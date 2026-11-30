@@ -172,10 +172,12 @@ export default function PlayerBar({
   const audioRefA = useRef(null)
   const audioRefB = useRef(null)
   const activeDeckRef = useRef('A')
+  const incomingDeckRef = useRef('')
   const fadeIntervalRef = useRef(null)
   const fadeOutAudioRef = useRef(null) // outgoing deck while a crossfade is running
   const upNextTrackRef = useRef(upNextTrack)
   upNextTrackRef.current = upNextTrack
+  const standbyPreloadAttemptedVidRef = useRef('')
 
   const getActiveAudio = () => (activeDeckRef.current === 'A' ? audioRefA.current : audioRefB.current)
   const getInactiveAudio = () => (activeDeckRef.current === 'A' ? audioRefB.current : audioRefA.current)
@@ -184,11 +186,24 @@ export default function PlayerBar({
   const unloadAudio = (audio) => {
     if (!audio) return
     audio.dataset.vid = ''
+    delete audio.dataset.standbyVid
     try {
       audio.pause()
       audio.removeAttribute('src')
       audio.load()
     } catch {}
+  }
+
+  // Computes authoritative effective end duration for crossfade & stall checks:
+  // rejects SBR 2x / VBR bloat (>= 1.55x) and respects slightly shorter real streams (up to 45s shorter).
+  const computeEffectiveEndDuration = (targetDur, rawDur) => {
+    const tDur = Number(targetDur) > 0 ? Number(targetDur) : 0
+    const rDur = typeof rawDur === 'number' && isFinite(rawDur) && rawDur > 0 ? rawDur : 0
+    if (tDur <= 0) return rDur
+    if (rDur <= 0) return tDur
+    if (rDur >= tDur * 1.55) return tDur
+    if (rDur < tDur && tDur - rDur <= 45 && rDur > 15) return rDur
+    return rDur > tDur ? rDur : tDur
   }
 
   // Instantly completes any running crossfade: stops the outgoing deck and restores the
@@ -199,6 +214,7 @@ export default function PlayerBar({
       clearInterval(fadeIntervalRef.current)
       fadeIntervalRef.current = null
     }
+    incomingDeckRef.current = ''
     const outgoing = fadeOutAudioRef.current
     fadeOutAudioRef.current = null
     const active = getActiveAudio()
@@ -928,6 +944,61 @@ export default function PlayerBar({
     }
   }, [])
 
+  // Pre-buffer upNextTrack onto the standby audio deck ONLY near the end of the current track
+  // (or once active deck has buffered ahead), preventing early socket-pool exhaustion while
+  // ensuring instant <15ms crossfades & zero delay at track boundaries on both Mac & Mobile.
+  const prewarmStandbyNearEnd = useCallback(async (nextTrack) => {
+    if (!nextTrack?.video_id || playbackMode !== 'app' || useIframeFallbackRef.current || showVideoRef.current) return
+    if (!isPlayingRef.current || repeatModeRef.current === 'one') return
+    if (sleepTimerRef.current?.active && sleepTimerRef.current?.mode === 'end_of_track') return
+    const nextVid = nextTrack.video_id
+    if (!nextVid || nextVid === resolvedVidRef.current) return
+    const activeAudio = getActiveAudio()
+    const standbyAudio = getInactiveAudio()
+    if (!activeAudio || !activeAudio.getAttribute('src') || activeAudio.readyState < 3) return
+    if (!standbyAudio || standbyAudio === fadeOutAudioRef.current || fadeIntervalRef.current || incomingDeckRef.current) return
+    if (standbyAudio.dataset.standbyVid === nextVid && standbyAudio.getAttribute('src')) return
+    if (standbyPreloadAttemptedVidRef.current === nextVid) return
+    standbyPreloadAttemptedVidRef.current = nextVid
+
+    let standbySrc = null
+    try {
+      standbySrc = await createOfflineAudioUrl(nextVid)
+    } catch {}
+    if (!standbySrc) {
+      const cached = getCachedAudioSource(nextVid)
+      standbySrc = typeof cached === 'string' ? cached : cached?.url || null
+    }
+    if (!standbySrc) {
+      const prewarmed = await prewarmTrack(nextTrack)
+      const freshCached = getCachedAudioSource(nextVid) || prewarmed
+      standbySrc = typeof freshCached === 'string' ? freshCached : freshCached?.url || null
+    }
+
+    if (!standbySrc) {
+      standbyPreloadAttemptedVidRef.current = ''
+      return
+    }
+    if (playbackMode !== 'app' || useIframeFallbackRef.current || showVideoRef.current || !isPlayingRef.current) return
+    if (nextVid !== upNextTrackRef.current?.video_id || nextVid === resolvedVidRef.current) return
+    const latestStandby = getInactiveAudio()
+    if (!latestStandby || latestStandby === fadeOutAudioRef.current || fadeIntervalRef.current || incomingDeckRef.current) return
+
+    try {
+      latestStandby.pause()
+      latestStandby.preload = 'auto'
+      latestStandby.volume = 0
+      latestStandby.dataset.vid = ''
+      latestStandby.dataset.standbyVid = nextVid
+      if (latestStandby.getAttribute('src') !== standbySrc) {
+        latestStandby.src = standbySrc
+        latestStandby.load()
+      }
+    } catch {}
+  }, [playbackMode])
+  const prewarmStandbyNearEndRef = useRef(prewarmStandbyNearEnd)
+  prewarmStandbyNearEndRef.current = prewarmStandbyNearEnd
+
   useEffect(() => {
     const activeVid = resolvedVid || track?.video_id
     pruneIdleAudioUrls([activeVid, upNextTrackRef.current?.video_id].filter(Boolean))
@@ -938,6 +1009,7 @@ export default function PlayerBar({
     clearEndTriggered()
     clearNearEndStallCheck()
     prematureRetryVidRef.current = ''
+    standbyPreloadAttemptedVidRef.current = ''
     currentTimeRef.current = 0
     setCurrentTime(0)
     setScrubTime(0)
@@ -947,10 +1019,12 @@ export default function PlayerBar({
     lastNativeReportSecRef.current = 0
     setUseIframeFallback(false)
 
+    const cachedMeta = track?.video_id ? getCachedAudioSource(track.video_id) : null
     const initialDur =
       parseDurationText(track?.duration_text) ||
       Number(track?.duration_sec || 0) ||
-      Number(track?.duration || 0)
+      Number(track?.duration || 0) ||
+      Number(cachedMeta?.duration || 0)
     authoritativeDurationRef.current = initialDur
     setDuration(initialDur)
 
@@ -1125,20 +1199,20 @@ export default function PlayerBar({
       if (isPlayingRef.current) {
         loadWatchdogRef.current = setTimeout(async () => {
           if (cancelled) return
-          const active = getActiveAudio()
-          if (isPlayingRef.current && active && active.dataset.vid === resolvedVid) {
-            if ((active.currentTime || 0) < 0.1 && (active.paused || active.readyState < 2)) {
+          if (isPlayingRef.current && targetAudio && targetAudio.dataset.vid === resolvedVid) {
+            if ((targetAudio.currentTime || 0) < 0.1 && (targetAudio.paused || targetAudio.readyState < 2)) {
               console.warn('[UpBeat] Playback watchdog triggered for', resolvedVid)
               try {
-                await active.play()
+                await targetAudio.play()
                 return
               } catch {}
-              if (active.src && active.src.includes('/api/audio/')) {
+              if (targetAudio.src && targetAudio.src.includes('/api/audio/')) {
                 try {
                   const direct = await resolveStandaloneAudio(resolvedVid, track)
                   if (direct?.url && !cancelled) {
-                    active.src = direct.url
-                    await active.play()
+                    targetAudio.src = direct.url
+                    targetAudio.load()
+                    await targetAudio.play()
                     return
                   }
                 } catch {}
@@ -1151,7 +1225,7 @@ export default function PlayerBar({
               onNextRef.current()
             }
           }
-        }, 9000)
+        }, 5500)
       }
 
       const targetVol = isMutedRef.current ? 0 : volumeRef.current / 100
@@ -1164,13 +1238,22 @@ export default function PlayerBar({
         currentActive.dataset.vid !== resolvedVid
 
       const isDocumentHidden = typeof document !== 'undefined' && Boolean(document.hidden)
+      const isNativeRuntime =
+        typeof window !== 'undefined' &&
+        Boolean(
+          window.Capacitor?.isNativePlatform?.() ||
+          window.UpBeatNative?.isDesktop ||
+          window.webkit?.messageHandlers?.upbeatNative
+        )
 
-      if (isDocumentHidden && currentActive && isPrevPlaying && isPlayingRef.current) {
-        // Continuous background playback (Safari/Chrome tab hidden or minimized):
+      if (isDocumentHidden && !isNativeRuntime && currentActive && isPlayingRef.current) {
+        // Continuous background playback (mobile/desktop web browser tab hidden or minimized):
         // Directly reuse the active, already-blessed audio element to eliminate browser background autoplay blocks.
-        // The idle deck is NOT loaded here, so it can never start a duplicate copy in the background.
+        // Includes post-onEnded transitions so the browser never blocks Deck B in a hidden tab!
         unloadAudio(targetAudio)
+        activeDeckRef.current = currentActive === audioRefA.current ? 'A' : 'B'
         currentActive.dataset.vid = resolvedVid
+        delete currentActive.dataset.standbyVid
         currentActive.src = streamSrc
         currentActive.volume = targetVol
         currentActive.load()
@@ -1182,30 +1265,48 @@ export default function PlayerBar({
         return
       }
 
-      // Abort previous pending stream on rapid clicks to free socket bandwidth immediately
-      if (targetAudio.src && targetAudio.src !== streamSrc) {
-        try {
-          targetAudio.pause()
-          targetAudio.removeAttribute('src')
-          targetAudio.load()
-        } catch {}
+      const alreadyPreloaded =
+        targetAudio.dataset.standbyVid === resolvedVid &&
+        targetAudio.getAttribute('src') === streamSrc &&
+        !targetAudio.error &&
+        (targetAudio.readyState >= 2 || targetAudio.networkState === 2)
+
+      if (!alreadyPreloaded) {
+        // Abort previous pending stream on rapid clicks to free socket bandwidth immediately
+        if (targetAudio.src && targetAudio.src !== streamSrc) {
+          try {
+            targetAudio.pause()
+            targetAudio.removeAttribute('src')
+            targetAudio.load()
+          } catch {}
+        }
+
+        targetAudio.dataset.vid = resolvedVid
+        delete targetAudio.dataset.standbyVid
+        targetAudio.src = streamSrc
+        targetAudio.load()
+      } else {
+        targetAudio.dataset.vid = resolvedVid
+        delete targetAudio.dataset.standbyVid
       }
 
-      targetAudio.dataset.vid = resolvedVid
-      targetAudio.src = streamSrc
-      targetAudio.load()
-
       const xfadeSec = Number(crossfadeSecRef.current) || 0
+      const prevRemSec =
+        currentActive && isFinite(currentActive.duration) && currentActive.duration > 0
+          ? Math.max(0, currentActive.duration - (currentActive.currentTime || 0))
+          : xfadeSec
 
-      if (isPrevPlaying && isPlayingRef.current && xfadeSec > 0) {
+      if (isPrevPlaying && isPlayingRef.current && xfadeSec > 0 && prevRemSec > 0.35) {
         // Configurable dual-deck crossfade:
         // - Full user-configured duration (2s–12s) when auto-transitioning at end of track
         // - Snappy <=1.5s blend when manually skipping mid-track
+        incomingDeckRef.current = targetDeck
         targetAudio.volume = 0
         let started = true
         try {
           await targetAudio.play()
         } catch (err) {
+          incomingDeckRef.current = ''
           if (err?.name === 'NotAllowedError') {
             setIsPlaying(false)
             isPlayingRef.current = false
@@ -1213,17 +1314,23 @@ export default function PlayerBar({
           }
           started = false
         }
-        if (cancelled) return // a newer track owns the decks now — touch nothing
+        if (cancelled) {
+          incomingDeckRef.current = ''
+          return // a newer track owns the decks now — touch nothing
+        }
 
         if (!started) {
+          incomingDeckRef.current = ''
           // If dual-deck play was blocked (e.g. autoplay restriction on the idle deck),
           // reuse currentActive immediately so playback never dies!
           if (currentActive) {
             unloadAudio(targetAudio)
             activeDeckRef.current = currentActive === audioRefA.current ? 'A' : 'B'
             currentActive.dataset.vid = resolvedVid
+            delete currentActive.dataset.standbyVid
             currentActive.src = streamSrc
             currentActive.volume = targetVol
+            currentActive.load()
             try {
               await currentActive.play()
               return
@@ -1234,14 +1341,44 @@ export default function PlayerBar({
         }
 
         activeDeckRef.current = targetDeck
+        incomingDeckRef.current = ''
+        clearLoadWatchdog()
 
         const oldAudio = currentActive
+        const postPlayOldRemSec =
+          oldAudio && isFinite(oldAudio.duration) && oldAudio.duration > 0
+            ? Math.max(0, oldAudio.duration - (oldAudio.currentTime || 0))
+            : xfadeSec
+        const canOverlapNow =
+          oldAudio &&
+          oldAudio !== targetAudio &&
+          !oldAudio.paused &&
+          !oldAudio.ended &&
+          oldAudio.volume > 0.01 &&
+          postPlayOldRemSec > 0.35
+
+        if (!canOverlapNow) {
+          // Outgoing track finished while incoming buffered — play at full volume immediately
+          if (oldAudio && oldAudio !== targetAudio) {
+            unloadAudio(oldAudio)
+          }
+          try {
+            targetAudio.volume = isMutedRef.current ? 0 : volumeRef.current / 100
+          } catch {}
+          return
+        }
+
         const oldStartVol = oldAudio.volume
         const fadeStart = Date.now()
-        const fadeDuration = Math.max(300, autoFadeMs > 0 ? autoFadeMs : Math.min(xfadeSec * 1000, 1500))
+        const requestedFadeMs = autoFadeMs > 0 ? autoFadeMs : Math.min(xfadeSec * 1000, 1500)
+        const fadeDuration = Math.max(300, Math.min(requestedFadeMs, Math.round(postPlayOldRemSec * 1000)))
         fadeOutAudioRef.current = oldAudio
 
         fadeIntervalRef.current = setInterval(() => {
+          if (!oldAudio || oldAudio.ended || oldAudio.paused) {
+            finishCrossfadeNow()
+            return
+          }
           const elapsed = Date.now() - fadeStart
           const progress = Math.min(1, elapsed / fadeDuration)
           const liveTargetVol = isMutedRef.current ? 0 : volumeRef.current / 100
@@ -1258,11 +1395,12 @@ export default function PlayerBar({
           if (progress >= 1) finishCrossfadeNow()
         }, 40)
       } else {
-        // Initial play, paused state, or crossfade off: switch immediately
+        // Initial play, paused state, or crossfade off (or outgoing already ended): switch immediately at full volume
         if (currentActive && currentActive !== targetAudio) {
           unloadAudio(currentActive)
         }
         activeDeckRef.current = targetDeck
+        incomingDeckRef.current = ''
         targetAudio.volume = targetVol
         if (isPlayingRef.current) {
           targetAudio.play().catch((err) => {
@@ -1276,8 +1414,10 @@ export default function PlayerBar({
               unloadAudio(targetAudio)
               activeDeckRef.current = currentActive === audioRefA.current ? 'A' : 'B'
               currentActive.dataset.vid = resolvedVid
+              delete currentActive.dataset.standbyVid
               currentActive.src = streamSrc
               currentActive.volume = targetVol
+              currentActive.load()
               currentActive.play().catch((err2) => {
                 if (err2?.name === 'NotAllowedError') {
                   setIsPlaying(false)
@@ -1516,13 +1656,24 @@ export default function PlayerBar({
         // Multi-tier End-of-Track and Freeze Protection:
         // Must be currently playing the resolvedVid, cur must have progressed (> 0.5s),
         // and targetDur must be established (> 5s).
-        // If rawDur is valid and longer than targetDur, targetDur was an underestimate.
-        // Never trigger early crossfade if audio still has more to play!
-        const effectiveEndDur = (typeof rawDur === 'number' && isFinite(rawDur) && rawDur > targetDur) ? rawDur : targetDur
+        const effectiveEndDur = computeEffectiveEndDuration(targetDur, rawDur)
         const timeSinceAdvance = Date.now() - (lastCurChangeTimeRef.current || Date.now())
         const isEnded = Boolean(audio.ended)
         const reachedTargetEnd = effectiveEndDur > 5 && cur >= effectiveEndDur - 0.4
-        const stalledNearEnd = effectiveEndDur > 5 && cur >= effectiveEndDur - 2.0 && cur > 5 && timeSinceAdvance >= 1500
+        const stalledNearEnd =
+          effectiveEndDur > 5 &&
+          cur > 5 &&
+          timeSinceAdvance >= 1500 &&
+          (cur >= effectiveEndDur - 4.0 || (typeof rawDur === 'number' && isFinite(rawDur) && rawDur > 5 && cur >= rawDur - 2.5))
+        let atBufferedTailEof = false
+        try {
+          if (cur > 10 && timeSinceAdvance >= 2000 && effectiveEndDur > 20 && cur >= effectiveEndDur * 0.88 && audio.buffered && audio.buffered.length > 0) {
+            const bufEnd = audio.buffered.end(audio.buffered.length - 1)
+            if (bufEnd > 0 && cur >= bufEnd - 0.35 && cur >= effectiveEndDur - 15) {
+              atBufferedTailEof = true
+            }
+          }
+        } catch {}
         const authDur = authoritativeDurationRef.current
         const hasSbr2xMismatch =
           authDur > 20 &&
@@ -1536,11 +1687,11 @@ export default function PlayerBar({
           cur > 5 &&
           Math.abs(cur - rawDur / 2) <= 3.0 &&
           timeSinceAdvance >= 1800
-        const midTrackStall = cur > 1 && timeSinceAdvance >= 12000
+        const midTrackStall = cur > 1 && timeSinceAdvance >= 5000
 
         if (midTrackStall && isPlayingRef.current && !showVideoRef.current) {
           audio.play().catch(() => {})
-          if (timeSinceAdvance >= 18000 && !isEndTriggered(activeVid)) {
+          if (timeSinceAdvance >= 10000 && !isEndTriggered(activeVid)) {
             console.warn('[UpBeat] Mid-track stall recovery: advancing track')
             markEndTriggered(activeVid)
             if (handleTrackEndedRef.current?.()) return
@@ -1549,9 +1700,24 @@ export default function PlayerBar({
           }
         }
 
-        // Early Overlap Crossfade Trigger: start next song `xfadeSec` seconds before current song ends
+        // Near-end standby deck pre-buffering (within last ~14-16s so Deck B is readyState >= 3 before crossfade/end)
         const xfade = Number(crossfadeSecRef.current) || 0
         const isEndSleep = sleepTimerRef.current?.active && sleepTimerRef.current?.mode === 'end_of_track'
+        const preloadLeadSec = Math.max(xfade + 10, 14)
+        if (
+          cur > 8 &&
+          !isEndSleep &&
+          repeatModeRef.current !== 'one' &&
+          effectiveEndDur > preloadLeadSec + 4 &&
+          cur >= effectiveEndDur - preloadLeadSec &&
+          cur < effectiveEndDur - xfade - 0.5 &&
+          upNextTrackRef.current?.video_id &&
+          !(typeof document !== 'undefined' && document.hidden)
+        ) {
+          prewarmStandbyNearEndRef.current?.(upNextTrackRef.current)
+        }
+
+        // Early Overlap Crossfade Trigger: start next song `xfadeSec` seconds before current song ends
         if (
           xfade > 0 &&
           repeatModeRef.current !== 'one' &&
@@ -1567,7 +1733,7 @@ export default function PlayerBar({
           return
         }
 
-        if ((isEnded || reachedTargetEnd || stalledNearEnd || isSbr2xFreeze) && !isEndTriggered(activeVid) && cur > 0.5) {
+        if ((isEnded || reachedTargetEnd || stalledNearEnd || atBufferedTailEof || isSbr2xFreeze) && !isEndTriggered(activeVid) && cur > 0.5) {
           markEndTriggered(activeVid)
           if (handleTrackEndedRef.current?.()) return
           onNextRef.current()
@@ -1717,7 +1883,7 @@ export default function PlayerBar({
     const cur = audioEl.currentTime || 0
     const targetDur = duration > 0 ? duration : (authoritativeDurationRef.current || parseDurationText(trackRef.current?.duration_text))
     const rawDur = audioEl.duration
-    const effectiveEndDur = (typeof rawDur === 'number' && isFinite(rawDur) && rawDur > targetDur) ? rawDur : targetDur
+    const effectiveEndDur = computeEffectiveEndDuration(targetDur, rawDur)
 
     // Early stall recovery (e.g. upstream stream truncated at ~10s boundary)
     if (
@@ -1747,7 +1913,7 @@ export default function PlayerBar({
       return
     }
 
-    if (!(effectiveEndDur > 5 && cur > 5 && cur >= effectiveEndDur - 2.0) || isEndTriggered(vid)) {
+    if (!(effectiveEndDur > 5 && cur > 5 && cur >= effectiveEndDur - 4.0) || isEndTriggered(vid)) {
       return
     }
     if (nearEndStallTimerRef.current) return
@@ -1766,12 +1932,12 @@ export default function PlayerBar({
       const liveCur = audioEl.currentTime || 0
       const liveRawDur = audioEl.duration
       const liveTargetDur = authoritativeDurationRef.current || parseDurationText(trackRef.current?.duration_text)
-      const liveEndDur = (typeof liveRawDur === 'number' && isFinite(liveRawDur) && liveRawDur > liveTargetDur) ? liveRawDur : liveTargetDur
+      const liveEndDur = computeEffectiveEndDuration(liveTargetDur, liveRawDur)
       const stalledTime = Date.now() - (lastCurChangeTimeRef.current || 0)
       if (
         liveEndDur > 5 &&
         liveCur > 5 &&
-        liveCur >= liveEndDur - 2.0 &&
+        liveCur >= liveEndDur - 4.0 &&
         (audioEl.ended || audioEl.paused || audioEl.readyState < 3 || stalledTime >= 1400) &&
         !isEndTriggered(vid)
       ) {
@@ -1829,9 +1995,24 @@ export default function PlayerBar({
               }
               const targetDur = duration > 0 ? duration : (authoritativeDurationRef.current || parseDurationText(track?.duration_text))
               const rawDur = e.currentTarget.duration
-              const effectiveEndDur = (typeof rawDur === 'number' && isFinite(rawDur) && rawDur > targetDur) ? rawDur : targetDur
-
+              const effectiveEndDur = computeEffectiveEndDuration(targetDur, rawDur)
+              const xfade = Number(crossfadeSecRef.current) || 0
               const isEndSleep = sleepTimerRef.current?.active && sleepTimerRef.current?.mode === 'end_of_track'
+              const preloadLeadSec = Math.max(xfade + 10, 14)
+
+              if (
+                cur > 8 &&
+                !isEndSleep &&
+                repeatModeRef.current !== 'one' &&
+                effectiveEndDur > preloadLeadSec + 4 &&
+                cur >= effectiveEndDur - preloadLeadSec &&
+                cur < effectiveEndDur - xfade - 0.5 &&
+                upNextTrackRef.current?.video_id &&
+                !(typeof document !== 'undefined' && document.hidden)
+              ) {
+                prewarmStandbyNearEndRef.current?.(upNextTrackRef.current)
+              }
+
               if (isEndSleep) {
                 if (sleepTimerRef.current?.fadeOut && effectiveEndDur > 15 && cur >= effectiveEndDur - 15) {
                   const factor = Math.max(0, (effectiveEndDur - cur) / 15)
@@ -1839,7 +2020,6 @@ export default function PlayerBar({
                   e.currentTarget.volume = baseVol * factor
                 }
               } else {
-                const xfade = Number(crossfadeSecRef.current) || 0
                 if (
                   xfade > 0 &&
                   repeatModeRef.current !== 'one' &&
@@ -1856,33 +2036,35 @@ export default function PlayerBar({
             }
           }}
           onLoadedMetadata={(e) => {
+            const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
+            if (!isTargetDeck) return
             setIsLoadingStream(false)
-            if (activeDeckRef.current === deck && e.currentTarget.dataset.vid === resolvedVidRef.current) {
-              sanitizeDuration(e.currentTarget.duration)
-              if (pendingSeekSecRef.current !== null && pendingSeekSecRef.current > 0) {
-                try {
-                  e.currentTarget.currentTime = pendingSeekSecRef.current
-                  pendingSeekSecRef.current = null
-                } catch {}
-              }
-              if (isPlayingRef.current && !showVideoRef.current && e.currentTarget.paused && !fadeIntervalRef.current) {
-                e.currentTarget.play().catch(() => {})
-              }
+            sanitizeDuration(e.currentTarget.duration)
+            if (pendingSeekSecRef.current !== null && pendingSeekSecRef.current > 0) {
+              try {
+                e.currentTarget.currentTime = pendingSeekSecRef.current
+                pendingSeekSecRef.current = null
+              } catch {}
+            }
+            if (isPlayingRef.current && !showVideoRef.current && e.currentTarget.paused && !fadeIntervalRef.current) {
+              e.currentTarget.play().catch(() => {})
             }
           }}
           onLoadedData={(e) => {
+            const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
+            if (!isTargetDeck) return
             setIsLoadingStream(false)
-            if (activeDeckRef.current === deck && e.currentTarget.dataset.vid === resolvedVidRef.current && isPlayingRef.current && !showVideoRef.current && e.currentTarget.paused && !fadeIntervalRef.current) {
+            if (isPlayingRef.current && !showVideoRef.current && e.currentTarget.paused && !fadeIntervalRef.current) {
               e.currentTarget.play().catch(() => {})
             }
           }}
           onCanPlay={(e) => {
+            const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
+            if (!isTargetDeck) return
             setIsLoadingStream(false)
-            if (activeDeckRef.current === deck && e.currentTarget.dataset.vid === resolvedVidRef.current) {
-              clearNearEndStallCheck()
-              if (isPlayingRef.current && !showVideoRef.current && e.currentTarget.paused && !fadeIntervalRef.current) {
-                e.currentTarget.play().catch(() => {})
-              }
+            clearNearEndStallCheck()
+            if (isPlayingRef.current && !showVideoRef.current && e.currentTarget.paused && !fadeIntervalRef.current) {
+              e.currentTarget.play().catch(() => {})
             }
           }}
           onDurationChange={(e) => {
@@ -1891,7 +2073,8 @@ export default function PlayerBar({
             }
           }}
           onPlay={(e) => {
-            if (!isPlayingRef.current || showVideoRef.current) {
+            const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
+            if (!isTargetDeck || !isPlayingRef.current || showVideoRef.current) {
               try {
                 e.currentTarget.pause()
               } catch {}
@@ -1900,12 +2083,10 @@ export default function PlayerBar({
             setIsLoadingStream(false)
             clearLoadWatchdog()
             clearNearEndStallCheck()
-            if (activeDeckRef.current === deck || e.currentTarget.dataset.vid === resolvedVid) {
-              setIsPlaying(true)
-              isPlayingRef.current = true
-              lastCurChangeTimeRef.current = Date.now()
-              notifyNativePlaybackRef.current?.(true, e.currentTarget.currentTime || 0, effectiveDurationRef.current)
-            }
+            setIsPlaying(true)
+            isPlayingRef.current = true
+            lastCurChangeTimeRef.current = Date.now()
+            notifyNativePlaybackRef.current?.(true, e.currentTarget.currentTime || 0, effectiveDurationRef.current)
           }}
           onPause={() => {
             // Synthetic pause events fired by the browser during buffering, source changes,

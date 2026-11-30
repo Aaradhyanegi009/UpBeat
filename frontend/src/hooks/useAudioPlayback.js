@@ -337,7 +337,10 @@ export function useAudioPlayback({
             try {
               let related = []
               try {
-                related = await fetchRelatedCompanionTracks([anchor], 12)
+                related = await Promise.race([
+                  fetchRelatedCompanionTracks([anchor], 12),
+                  new Promise((resolve) => setTimeout(() => resolve([]), 4500))
+                ])
               } catch {}
               let fresh = (related || []).filter(
                 (cand) =>
@@ -700,8 +703,9 @@ export function useAudioPlayback({
     const ctx = activePlaybackContext || []
     const idx = ctx.findIndex((t) => sameTrack(t, currentTrack))
     const rest = idx >= 0 ? ctx.slice(idx + 1) : []
-    return [...queue, ...rest].slice(0, 60)
-  }, [activePlaybackContext, currentTrack, queue])
+    const wrapped = repeatMode === 'all' && idx > 0 ? ctx.slice(0, idx) : []
+    return [...queue, ...rest, ...wrapped].slice(0, 60)
+  }, [activePlaybackContext, currentTrack, queue, repeatMode])
 
   const cycleRepeatMode = useCallback(() => {
     const prev = repeatModeRef.current

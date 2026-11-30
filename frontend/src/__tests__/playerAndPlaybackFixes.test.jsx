@@ -772,4 +772,92 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
       expect(searchCalls).toBeGreaterThanOrEqual(beforeCalls)
     })
   })
+
+  it('PlayerBar triggers crossfade accurately despite 2x SBR raw duration bloat and restores full volume when outgoing deck ends during transition', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const s = String(url)
+      if (s.includes('/api/audio-info/sbrSong0001')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/sbrSong0001', duration: 200 })
+        }
+      }
+      if (s.includes('/api/audio-info/nextSong002')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/nextSong002', duration: 180 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const onNext = vi.fn()
+    const t1 = { video_id: 'sbrSong0001', title: 'SBR Song', artist: 'Artist A', duration_text: '3:20' }
+    const t2 = { video_id: 'nextSong002', title: 'Next Song', artist: 'Artist B', duration_text: '3:00' }
+
+    const { container, rerender } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={t1}
+        upNextTrack={t2}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={5}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const audios = Array.from(container.querySelectorAll('audio'))
+    const deck1 = audios.find((a) => a.dataset.vid === 'sbrSong0001')
+    const deck2 = audios.find((a) => a !== deck1)
+    expect(deck1).toBeTruthy()
+    expect(deck2).toBeTruthy()
+
+    // Inject 2x SBR duration (400s for 200s track) + paused=false
+    Object.defineProperty(deck1, 'duration', { value: 400, configurable: true })
+    Object.defineProperty(deck1, 'paused', { value: false, configurable: true })
+    Object.defineProperty(deck1, 'ended', { value: true, configurable: true })
+    Object.defineProperty(deck1, 'currentTime', { value: 195.5, configurable: true })
+
+    // Even with 400s rawDur, computeEffectiveEndDuration uses 200s and fires crossfade at 195s!
+    fireEvent.timeUpdate(deck1)
+    expect(onNext).toHaveBeenCalledTimes(1)
+
+    // Rerender with Song B while deck1 already has ended=true
+    rerender(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={t2}
+        upNextTrack={null}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={5}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    // Outgoing deck already ended -> incoming deck must play at full target volume (0.8), NEVER fade from 0!
+    expect(deck2.dataset.vid).toBe('nextSong002')
+    expect(deck2.volume).toBeCloseTo(0.8, 2)
+  })
 })

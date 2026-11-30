@@ -1,6 +1,7 @@
 """Audio streaming/downloading, local offline cache management, and favorites routes."""
 
 import concurrent.futures
+from collections import OrderedDict
 import json
 import os
 import re
@@ -44,6 +45,96 @@ _STREAM_HTTP_SESSION.mount(
     ext_requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=2),
 )
 _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MB bounded ranges for stable streaming
+_WINDOW_CACHE_MAX_WINDOWS = 24  # Up to 24 MB total read-ahead RAM across recent tracks
+_WINDOW_CACHE_LOCK = threading.Lock()
+_WINDOW_INFLIGHT_LOCKS: Dict[Tuple[str, int], threading.Lock] = {}
+_PARTIAL_WINDOW_CACHE: "OrderedDict[Tuple[str, int], Tuple[str, bytes]]" = OrderedDict()
+
+
+def _invalidate_window_cache(video_id: str) -> None:
+    with _WINDOW_CACHE_LOCK:
+        stale = [k for k in _PARTIAL_WINDOW_CACHE if k[0] == video_id]
+        for k in stale:
+            _PARTIAL_WINDOW_CACHE.pop(k, None)
+
+
+def _get_or_fetch_aligned_window(
+    video_id: str,
+    win_start: int,
+    total_size: int,
+    stream_url: str,
+    ua: str,
+    stream_lookup,
+    invalidate_fn,
+    title: str,
+    artist: str,
+    expected_duration: int,
+) -> Optional[bytes]:
+    """
+    Fetches & caches a 1 MB aligned byte window for sequential small-Range browser/WKWebView
+    requests (e.g. Apple AVFoundation 64 KB chunks), deduplicating concurrent range fetches.
+    """
+    cache_key = (video_id, win_start)
+    with _WINDOW_CACHE_LOCK:
+        cached = _PARTIAL_WINDOW_CACHE.get(cache_key)
+        if cached and cached[0] == stream_url:
+            _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
+            return cached[1]
+        win_lock = _WINDOW_INFLIGHT_LOCKS.setdefault(cache_key, threading.Lock())
+
+    with win_lock:
+        with _WINDOW_CACHE_LOCK:
+            cached = _PARTIAL_WINDOW_CACHE.get(cache_key)
+            if cached and cached[0] == stream_url:
+                _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
+                return cached[1]
+
+        win_end = min(win_start + _STREAM_CHUNK_BYTES - 1, total_size - 1)
+        active_url = stream_url
+        active_ua = ua
+        for attempt in range(2):
+            r = _STREAM_HTTP_SESSION.get(
+                active_url,
+                headers={"User-Agent": active_ua, "Range": f"bytes={win_start}-{win_end}"},
+                stream=True,
+                timeout=15,
+            )
+            try:
+                if r.status_code in (403, 410):
+                    invalidate_fn(video_id)
+                    _invalidate_window_cache(video_id)
+                    if attempt == 0:
+                        fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                        if fresh and fresh.get("url"):
+                            active_url = fresh["url"]
+                            active_ua = fresh.get("ua", active_ua)
+                            continue
+                    return None
+                if r.status_code not in (200, 206):
+                    return None
+                buf = bytearray()
+                for piece in r.iter_content(chunk_size=65536):
+                    if piece:
+                        buf.extend(piece)
+                data = bytes(buf)
+                if not data:
+                    if attempt == 0:
+                        invalidate_fn(video_id)
+                        fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                        if fresh and fresh.get("url"):
+                            active_url = fresh["url"]
+                            active_ua = fresh.get("ua", active_ua)
+                            continue
+                    return None
+                with _WINDOW_CACHE_LOCK:
+                    _PARTIAL_WINDOW_CACHE[cache_key] = (active_url, data)
+                    _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
+                    while len(_PARTIAL_WINDOW_CACHE) > _WINDOW_CACHE_MAX_WINDOWS:
+                        _PARTIAL_WINDOW_CACHE.popitem(last=False)
+                return data
+            finally:
+                r.close()
+    return None
 
 
 class FavoriteTrackRequest(BaseModel):
@@ -443,6 +534,37 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
         active_url = stream_url
         active_ua = ua
         stream_refresh_attempts = 0
+        use_window_coalescing = (
+            target_end is not None
+            and total_size > 262144
+            and 16 < (target_end - start + 1) < _STREAM_CHUNK_BYTES
+        )
+        if use_window_coalescing:
+            while pos <= target_end:
+                win_start = (pos // _STREAM_CHUNK_BYTES) * _STREAM_CHUNK_BYTES
+                win_data = _get_or_fetch_aligned_window(
+                    video_id,
+                    win_start,
+                    total_size,
+                    active_url,
+                    active_ua,
+                    stream_lookup,
+                    invalidate_fn,
+                    title,
+                    artist,
+                    expected_duration,
+                )
+                if not win_data:
+                    break
+                offset = pos - win_start
+                take_end = min(len(win_data), target_end - win_start + 1)
+                if offset >= take_end:
+                    break
+                slice_bytes = win_data[offset:take_end]
+                pos += len(slice_bytes)
+                yield slice_bytes
+            return
+
         while target_end is None or pos <= target_end:
             chunk_end = (
                 min(pos + _STREAM_CHUNK_BYTES - 1, target_end)

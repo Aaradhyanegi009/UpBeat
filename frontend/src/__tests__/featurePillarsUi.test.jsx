@@ -341,7 +341,7 @@ describe('All 6 Feature Pillars UI & Integration', () => {
     expect(rpReorder).toHaveBeenCalledWith(0, 1)
   })
 
-  it('PlayerBar keeps standby audio deck unloaded during active playback (v7.6.2 single-stream architecture) and prewarms metadata at cur > 5s', async () => {
+  it('PlayerBar keeps standby deck unloaded early, pre-buffers near track end without playing prematurely, and prunes idle Blob URLs', async () => {
     vi.useFakeTimers()
     localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
     vi.stubGlobal('fetch', vi.fn(async (url) => {
@@ -367,7 +367,7 @@ describe('All 6 Feature Pillars UI & Integration', () => {
 
     const playTargets = []
     HTMLMediaElement.prototype.play = vi.fn(function () {
-      playTargets.push({ vid: this.dataset.vid || '' })
+      playTargets.push({ vid: this.dataset.vid || '', standbyVid: this.dataset.standbyVid || '' })
       return Promise.resolve()
     })
 
@@ -388,7 +388,7 @@ describe('All 6 Feature Pillars UI & Integration', () => {
         onTogglePlay={vi.fn()}
         onNext={vi.fn()}
         onPrev={vi.fn()}
-        crossfadeSec={0}
+        crossfadeSec={5}
       />
     )
 
@@ -403,15 +403,33 @@ describe('All 6 Feature Pillars UI & Integration', () => {
     const standbyDeck = audios.find((a) => a !== activeDeck)
     expect(activeDeck).toBeTruthy()
     expect(standbyDeck).toBeTruthy()
-    // Standby deck must NOT open a concurrent /api/audio/ stream while active deck is playing
-    expect(standbyDeck.getAttribute('src')).toBeFalsy()
-    expect(playTargets.every((p) => p.vid === 'trackAAA001')).toBe(true)
 
-    // Once active deck progresses past 5s, upNextTrack metadata is prewarmed without loading standby deck
+    // Early in playback (cur <= 6s): standby deck stays completely unloaded (zero socket contention!)
+    expect(standbyDeck.getAttribute('src')).toBeFalsy()
     Object.defineProperty(activeDeck, 'currentTime', { value: 6, configurable: true })
+    Object.defineProperty(activeDeck, 'duration', { value: 200, configurable: true })
+    Object.defineProperty(activeDeck, 'readyState', { value: 4, configurable: true })
     fireEvent.timeUpdate(activeDeck)
     expect(prewarmSpy).toHaveBeenCalledWith(t2)
     expect(standbyDeck.getAttribute('src')).toBeFalsy()
+
+    // Near end of active track (cur = 186s <= 14s remaining): standby deck pre-buffers silently
+    await act(async () => {
+      Object.defineProperty(activeDeck, 'currentTime', { value: 186, configurable: true })
+      fireEvent.timeUpdate(activeDeck)
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(standbyDeck.dataset.standbyVid).toBe('trackBBB002')
+    expect(standbyDeck.getAttribute('src')).toContain('trackBBB002')
+    expect(standbyDeck.volume).toBe(0)
+    expect(playTargets.every((p) => p.vid === 'trackAAA001' && !p.standbyVid)).toBe(true)
+
+    // Loaded events on standby deck must NOT trigger premature playback
+    standbyDeck.play = vi.fn(() => Promise.resolve())
+    fireEvent.loadedMetadata(standbyDeck)
+    fireEvent.loadedData(standbyDeck)
+    fireEvent.canPlay(standbyDeck)
+    expect(standbyDeck.play).not.toHaveBeenCalled()
   })
 
   it('NowPlayingView preserves Watch video &start= timestamp without reloading on tick and renders Jam reactions', () => {

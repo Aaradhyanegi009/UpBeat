@@ -201,10 +201,12 @@ export function prewarmTrack(trackOrVideoId) {
   const promise = (async () => {
     try {
       const entry = await getAudioSource(videoId, trackObj)
-      prewarmedSet.add(videoId)
-      if (prewarmedSet.size > 100) {
-        const first = prewarmedSet.values().next().value
-        prewarmedSet.delete(first)
+      if (entry?.url) {
+        prewarmedSet.add(videoId)
+        if (prewarmedSet.size > 100) {
+          const first = prewarmedSet.values().next().value
+          prewarmedSet.delete(first)
+        }
       }
       return entry || null
     } catch {

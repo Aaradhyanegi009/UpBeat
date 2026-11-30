@@ -141,6 +141,13 @@ describe('Phase 4 custom hooks & App smoke render', () => {
     })
     expect(result.current.isShuffle).toBe(false)
 
+    // Verify upNext wraps back to t1 on final track when repeatMode is 'all'
+    act(() => {
+      result.current.setRepeatMode('all')
+      result.current.handlePlayTrack(t3, 2, [t1, t2, t3])
+    })
+    expect(result.current.upNext.some((tr) => tr.video_id === t1.video_id)).toBe(true)
+
     window.Capacitor = { isNativePlatform: () => true }
     try {
       await act(async () => {

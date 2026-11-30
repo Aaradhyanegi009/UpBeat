@@ -32,12 +32,14 @@ class TestStreamingAndOffline(unittest.TestCase):
         self.orig_meta_file = offline_mod.DOWNLOADS_META_FILE
         offline_mod.DOWNLOADS_DIR = self.tmpdir.name
         offline_mod.DOWNLOADS_META_FILE = os.path.join(self.tmpdir.name, "downloads.json")
+        offline_mod._PARTIAL_WINDOW_CACHE.clear()
         _STREAM_CACHE.clear()
         self.client = TestClient(main_mod.app)
 
     def tearDown(self):
         offline_mod.DOWNLOADS_DIR = self.orig_downloads_dir
         offline_mod.DOWNLOADS_META_FILE = self.orig_meta_file
+        offline_mod._PARTIAL_WINDOW_CACHE.clear()
         _STREAM_CACHE.clear()
         self.tmpdir.cleanup()
 
@@ -266,6 +268,42 @@ class TestStreamingAndOffline(unittest.TestCase):
         self.assertEqual(del_res.status_code, 200)
         self.assertFalse(os.path.exists(local_path))
         self.assertEqual(self.client.get("/api/offline/tracks").json()["tracks"], [])
+
+    def test_small_range_requests_coalesce_into_single_aligned_upstream_window(self):
+        vid = "vLTajJOv-s4"
+        chunk_sz = offline_mod._STREAM_CHUNK_BYTES
+        full_payload = bytes([i % 251 for i in range(chunk_sz + 131072)])
+        stream_info = {
+            "url": "https://redirector.googlevideo.com/windowed-test",
+            "mime": "audio/mp4",
+            "clen": len(full_payload),
+            "ua": "TEST-UA",
+            "duration": 230,
+        }
+        _STREAM_CACHE[vid] = dict(stream_info)
+        upstream_ranges = []
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            rng = (headers or {}).get("Range", "")
+            upstream_ranges.append(rng)
+            bounds = rng.replace("bytes=", "").split("-")
+            s = int(bounds[0])
+            e = min(int(bounds[1]), len(full_payload) - 1)
+            return _FakeUpstreamResponse(206, chunks=[full_payload[s : e + 1]])
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=stream_info), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            r1 = self.client.get(f"/api/audio/{vid}", headers={"Range": "bytes=0-65535"})
+            r2 = self.client.get(f"/api/audio/{vid}", headers={"Range": "bytes=65536-131071"})
+            r3 = self.client.get(f"/api/audio/{vid}", headers={"Range": "bytes=131072-196607"})
+
+        self.assertEqual(r1.status_code, 206)
+        self.assertEqual(r1.content, full_payload[0:65536])
+        self.assertEqual(r2.content, full_payload[65536:131072])
+        self.assertEqual(r3.content, full_payload[131072:196608])
+        # All 3 consecutive 64KB WKWebView range requests share ONE upstream 1MB fetch
+        self.assertEqual(upstream_ranges, [f"bytes=0-{chunk_sz - 1}"])
 
 
 if __name__ == "__main__":
