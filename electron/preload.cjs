@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('UpBeatNative', {
   platform: 'win32',
   isDesktop: true,
   isWindows: true,
-  appVersion: '7.7.3',
+  appVersion: '8.0.0',
 
   updatePlayback: (playing, title, artist, thumb, duration, currentTime) => {
     ipcRenderer.send('upbeat:update-playback', {

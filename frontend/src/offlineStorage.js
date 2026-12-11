@@ -5,7 +5,7 @@
  * Works 100% offline with zero network connection.
  */
 
-import { getTrackDownloadUrl, getAudioSource, hasBackend, getApiBase } from './standaloneApi'
+import { getTrackDownloadUrl, getAudioSource, hasBackend, getApiBase } from './standaloneApi.js'
 
 const DB_NAME = 'upbeat_offline_db'
 const DB_VERSION = 1
@@ -246,9 +246,11 @@ export async function saveTrackOffline(track, optionsOrCallback = {}) {
   const primaryDl = getTrackDownloadUrl({ ...track, video_id: vid })
   if (primaryDl) candidateUrls.push(primaryDl)
 
-  // Direct backend audio endpoint
-  const streamEndpoint = `${getApiBase()}/audio/${encodeURIComponent(vid)}`
-  candidateUrls.push(streamEndpoint)
+  // Direct backend audio endpoint (when backend is configured)
+  if (hasBackend()) {
+    const streamEndpoint = `${getApiBase()}/audio/${encodeURIComponent(vid)}`
+    candidateUrls.push(streamEndpoint)
+  }
 
   // Direct YouTube audio stream resolver
   try {
@@ -266,7 +268,9 @@ export async function saveTrackOffline(track, optionsOrCallback = {}) {
       if (fvid && fvid !== vid) {
         const fbDl = getTrackDownloadUrl({ ...track, video_id: fvid })
         if (fbDl) candidateUrls.push(fbDl)
-        candidateUrls.push(`${getApiBase()}/audio/${encodeURIComponent(fvid)}`)
+        if (hasBackend()) {
+          candidateUrls.push(`${getApiBase()}/audio/${encodeURIComponent(fvid)}`)
+        }
       }
     }
   }
@@ -289,6 +293,11 @@ export async function saveTrackOffline(track, optionsOrCallback = {}) {
       const res = await fetch(url, controller ? { signal: controller.signal } : undefined)
       throwIfAborted(signal)
       if (res.ok) {
+        const contentTypeRaw = (res.headers?.get?.('content-type') || '').toLowerCase()
+        if (contentTypeRaw.startsWith('text/') || contentTypeRaw.includes('json') || contentTypeRaw.includes('html')) {
+          lastErr = new Error(`Download returned non-audio content-type (${contentTypeRaw})`)
+          continue
+        }
         const rawLen = Number(res.headers?.get?.('content-length') || 0)
         const total = Number.isFinite(rawLen) && rawLen > 0 ? rawLen : 0
         let blob = null

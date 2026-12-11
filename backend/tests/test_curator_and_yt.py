@@ -316,6 +316,86 @@ class TestCuratorAndYt(unittest.TestCase):
             self.assertEqual(out["clen"], 11682069)
             self.assertEqual(out["mime"], "audio/mp4")
 
+    def test_fast_innertube_audio_uses_visionos_with_visitor_data_and_refreshes_on_login_required(self):
+        post_calls = []
+
+        def fake_post(url, json=None, headers=None, timeout=4.0):
+            post_calls.append({"json": json, "headers": dict(headers or {})})
+            resp = MagicMock()
+            resp.status_code = 200
+            if len(post_calls) == 1:
+                resp.json.return_value = {"playabilityStatus": {"status": "LOGIN_REQUIRED"}}
+            else:
+                resp.json.return_value = {
+                    "playabilityStatus": {"status": "OK"},
+                    "videoDetails": {"lengthSeconds": "210", "title": "Afterglow", "author": "Artist"},
+                    "streamingData": {
+                        "adaptiveFormats": [
+                            {
+                                "itag": 140,
+                                "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                                "contentLength": "3456789",
+                                "bitrate": 128000,
+                                "url": "https://gv.test/visionos140",
+                            }
+                        ]
+                    },
+                }
+            return resp
+
+        def fake_get(url, headers=None, stream=True, timeout=4.0):
+            r = MagicMock()
+            r.status_code = 206
+            r.headers = {"Content-Range": "bytes 0-0/3456789"}
+            return r
+
+        with patch.object(
+            ic, "_get_visitor_data", side_effect=["stale-visitor", "fresh-visitor"]
+        ) as mock_vd, patch.object(ic._SESSION, "post", side_effect=fake_post), patch.object(
+            ic._SESSION, "get", side_effect=fake_get
+        ):
+            out = ic._fast_innertube_audio("fJ9rUzIMcZQ")
+
+        self.assertIsNotNone(out)
+        self.assertEqual(out["url"], "https://gv.test/visionos140")
+        self.assertEqual(len(post_calls), 2)
+        self.assertEqual(post_calls[0]["json"]["context"]["client"]["clientName"], "VISIONOS")
+        self.assertEqual(post_calls[0]["headers"].get("X-Goog-Visitor-Id"), "stale-visitor")
+        self.assertEqual(post_calls[1]["headers"].get("X-Goog-Visitor-Id"), "fresh-visitor")
+        self.assertEqual(post_calls[1]["headers"].get("Origin"), "https://www.youtube.com")
+        self.assertEqual(mock_vd.call_args_list[0].kwargs.get("force_refresh"), False)
+        self.assertEqual(mock_vd.call_args_list[1].kwargs.get("force_refresh"), True)
+
+    def test_probe_stream_full_range_rejects_near_eof_403(self):
+        seen_ranges = []
+
+        def fake_get(url, headers=None, stream=True, timeout=4.0):
+            rng = (headers or {}).get("Range", "")
+            seen_ranges.append(rng)
+            r = MagicMock()
+            if rng == "bytes=4998976-4999999":
+                r.status_code = 403
+                r.headers = {}
+            else:
+                r.status_code = 206
+                r.headers = {"Content-Range": "bytes 0-0/5000000"}
+            return r
+
+        with patch.object(ic._SESSION, "get", side_effect=fake_get):
+            verified = ic._probe_stream_full_range("https://gv.test/trunc", ic._VISIONOS_UA, declared_clen=5000000)
+
+        self.assertIsNone(verified)
+        self.assertEqual(
+            seen_ranges,
+            ["bytes=0-0", "bytes=1048576-1048576", "bytes=4998976-4999999"],
+        )
+
+    def test_probe_stream_full_range_returns_none_on_exception(self):
+        import requests as ext_requests
+
+        with patch.object(ic._SESSION, "get", side_effect=ext_requests.Timeout("timed out")):
+            self.assertIsNone(ic._probe_stream_full_range("https://gv.test/down", ic._VISIONOS_UA, declared_clen=5000000))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,11 +5,13 @@ import audioInfoHandler from '../../api/audio-info.js'
 import audioHandler from '../../api/audio.js'
 import socialHandler, { createSocialSessionToken } from '../../api/social.js'
 
+const VISIONOS_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
 const IOS_UA = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; US)'
 const ANDROID_UA =
   'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip'
 
-test('api/innertube enforces endpoint and service allowlist', async () => {
+test('api/innertube enforces endpoint and service allowlist and matches client headers', async () => {
   const badEndpoint = await innertubeHandler(
     new Request('https://upbeat.local/api/innertube', {
       method: 'POST',
@@ -30,8 +32,10 @@ test('api/innertube enforces endpoint and service allowlist', async () => {
 
   const origFetch = globalThis.fetch
   let calledUrl = ''
-  globalThis.fetch = async (url) => {
+  let calledHeaders = {}
+  globalThis.fetch = async (url, opts = {}) => {
     calledUrl = String(url)
+    calledHeaders = opts.headers || {}
     return new Response(JSON.stringify({ ok: true }), { status: 200 })
   }
   try {
@@ -44,6 +48,69 @@ test('api/innertube enforces endpoint and service allowlist', async () => {
     )
     assert.equal(okRes.status, 200)
     assert.equal(calledUrl, 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false')
+    assert.equal(calledHeaders.Origin, 'https://music.youtube.com')
+    assert.equal(calledHeaders.Referer, 'https://music.youtube.com')
+
+    const visitorRes = await innertubeHandler(
+      new Request('https://upbeat.local/api/innertube', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: 'visitor_id',
+          service: 'youtube',
+          visitorData: 'CgtSafeVisitor_123%3D',
+          body: { context: { client: { clientName: 'VISIONOS', clientVersion: '1.02' } } }
+        })
+      })
+    )
+    assert.equal(visitorRes.status, 200)
+    assert.equal(calledUrl, 'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false')
+    assert.equal(calledHeaders['User-Agent'], VISIONOS_UA)
+    assert.equal(calledHeaders.Origin, 'https://www.youtube.com')
+    assert.equal(calledHeaders['X-Youtube-Client-Name'], '101')
+    assert.equal(calledHeaders['X-Youtube-Client-Version'], '1.02')
+    assert.equal(calledHeaders['X-Goog-Visitor-Id'], 'CgtSafeVisitor_123%3D')
+
+    const unsafeVisitorRes = await innertubeHandler(
+      new Request('https://upbeat.local/api/innertube', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: 'player',
+          service: 'youtube',
+          visitorData: 'bad visitor value!',
+          body: { context: { client: { clientName: 'VISIONOS' } } }
+        })
+      })
+    )
+    assert.equal(unsafeVisitorRes.status, 200)
+    assert.equal(calledHeaders['X-Goog-Visitor-Id'], undefined)
+
+    await innertubeHandler(
+      new Request('https://upbeat.local/api/innertube', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: 'player',
+          service: 'youtube',
+          body: { context: { client: { clientName: 'ANDROID' } } }
+        })
+      })
+    )
+    assert.equal(calledHeaders['User-Agent'], ANDROID_UA)
+
+    await innertubeHandler(
+      new Request('https://upbeat.local/api/innertube', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: 'player',
+          service: 'youtube',
+          body: { context: { client: { clientName: 'IOS' } } }
+        })
+      })
+    )
+    assert.equal(calledHeaders['User-Agent'], IOS_UA)
   } finally {
     globalThis.fetch = origFetch
   }
@@ -69,6 +136,7 @@ test('api/audio-info supports path & query params, HEAD, and avoids HE-AAC', asy
   try {
     const pathRes = await audioInfoHandler(new Request('https://upbeat.local/api/audio-info/D8VEhcPeSlc'))
     assert.equal(pathRes.status, 200)
+    assert.equal(pathRes.headers.get('Cache-Control'), 'private, no-store')
     const json = await pathRes.json()
     assert.equal(json.video_id, 'D8VEhcPeSlc')
     assert.equal(json.url, '/api/audio/D8VEhcPeSlc')
@@ -90,14 +158,22 @@ test('api/audio-info supports path & query params, HEAD, and avoids HE-AAC', asy
   }
 })
 
-test('api/audio supports path & query, passes matching UA, handles HEAD, and never caches 403/500 as 200', async () => {
+test('api/audio supports path & query, uses VISIONOS primary UA, handles HEAD, and never caches 403/500 as 200', async () => {
   const origFetch = globalThis.fetch
   const seenAudioUAs = []
+  const seenPlayerHeaders = []
   let upstreamMode = 'ok'
 
   globalThis.fetch = async (url, opts = {}) => {
     const u = String(url)
+    if (u.includes('youtubei/v1/visitor_id')) {
+      return new Response(
+        JSON.stringify({ responseContext: { visitorData: 'CgtEdgeVisitor01' } }),
+        { status: 200 }
+      )
+    }
     if (u.includes('youtubei/v1/player')) {
+      seenPlayerHeaders.push(opts.headers || {})
       return new Response(
         JSON.stringify({
           playabilityStatus: { status: 'OK' },
@@ -132,12 +208,16 @@ test('api/audio supports path & query, passes matching UA, handles HEAD, and nev
   }
 
   try {
-    // 1. Path param GET without Range -> 200 OK with matching ANDROID UA
+    // 1. Path param GET without Range -> 200 OK with matching VISIONOS UA & visitor headers
     const res200 = await audioHandler(new Request('https://upbeat.local/api/audio/8SbUC-UaAxE'))
     assert.equal(res200.status, 200)
     assert.equal(await res200.text(), 'ABCD')
-    assert.equal(seenAudioUAs[0], ANDROID_UA)
+    assert.equal(seenAudioUAs[0], VISIONOS_UA)
     assert.notEqual(seenAudioUAs[0], IOS_UA)
+    assert.equal(seenPlayerHeaders[0].Origin, 'https://www.youtube.com')
+    assert.equal(seenPlayerHeaders[0]['X-Youtube-Client-Name'], '101')
+    assert.equal(seenPlayerHeaders[0]['X-Youtube-Client-Version'], '1.02')
+    assert.equal(seenPlayerHeaders[0]['X-Goog-Visitor-Id'], 'CgtEdgeVisitor01')
 
     // 2. Query param GET with Range -> 206 Partial Content
     const res206 = await audioHandler(
@@ -161,6 +241,217 @@ test('api/audio supports path & query, passes matching UA, handles HEAD, and nev
     const errRes = await audioHandler(new Request('https://upbeat.local/api/audio/8SbUC-UaAxE'))
     assert.equal(errRes.status, 502)
     assert.equal(errRes.headers.get('Cache-Control'), 'no-store')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('api/audio & api/audio-info support LOGIN_REQUIRED visitor refresh, ANDROID fallback, ?retry=1, and JioSaavn fallback', async () => {
+  const origFetch = globalThis.fetch
+
+  try {
+    // 1. LOGIN_REQUIRED triggers visitorData force-refresh & VISIONOS retry, plus ?retry=1 bypasses streamCache
+    let visitorCalls = 0
+    let playerCalls = 0
+    let streamHits = 0
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url)
+      if (u.includes('youtubei/v1/visitor_id')) {
+        visitorCalls += 1
+        if (visitorCalls === 1) {
+          // Force sw.js_data fallback on first call
+          return new Response('err', { status: 500 })
+        }
+        return new Response(
+          JSON.stringify({ responseContext: { visitorData: `CgtFreshVisitor_${visitorCalls}` } }),
+          { status: 200 }
+        )
+      }
+      if (u.includes('youtube.com/sw.js_data')) {
+        return new Response(')]}\'\n["CgtSwJsVisitor_01"]', { status: 200 })
+      }
+      if (u.includes('youtubei/v1/player')) {
+        playerCalls += 1
+        const body = JSON.parse(opts.body)
+        if (playerCalls === 1) {
+          assert.equal(body.context.client.clientName, 'VISIONOS')
+          assert.equal(opts.headers['X-Goog-Visitor-Id'], 'CgtSwJsVisitor_01')
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'LOGIN_REQUIRED' } }), {
+            status: 200
+          })
+        }
+        assert.equal(body.context.client.clientName, 'VISIONOS')
+        assert.equal(opts.headers['X-Goog-Visitor-Id'], `CgtFreshVisitor_${visitorCalls}`)
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { lengthSeconds: '195' },
+            streamingData: {
+              adaptiveFormats: [
+                {
+                  itag: 140,
+                  mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                  contentLength: '5',
+                  url: `https://gv.test/v_stream_${playerCalls}?expire=${Math.floor(Date.now() / 1000) + 3600}`
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      streamHits += 1
+      return new Response(`DATA_${playerCalls}`, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mp4', 'Content-Length': '6' }
+      })
+    }
+
+    const r1 = await audioHandler(new Request('https://upbeat.local/api/audio/VisLogin001'))
+    assert.equal(r1.status, 200)
+    assert.equal(await r1.text(), 'DATA_2')
+    assert.equal(visitorCalls, 2)
+    assert.equal(playerCalls, 2)
+
+    // Cached hit (no new player or visitor calls)
+    const rCached = await audioHandler(new Request('https://upbeat.local/api/audio/VisLogin001'))
+    assert.equal(rCached.status, 200)
+    assert.equal(await rCached.text(), 'DATA_2')
+    assert.equal(playerCalls, 2)
+
+    // ?retry=1 bypasses streamCache AND resets visitorData
+    const rRetry = await audioHandler(new Request('https://upbeat.local/api/audio/VisLogin001?retry=1'))
+    assert.equal(rRetry.status, 200)
+    assert.equal(await rRetry.text(), 'DATA_3')
+    assert.equal(visitorCalls, 3)
+    assert.equal(playerCalls, 3)
+    assert.equal(streamHits, 3)
+
+    // 2. ANDROID fallback when VISIONOS fails
+    const seenClients = []
+    let fallbackAudioUa = ''
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url)
+      if (u.includes('youtubei/v1/visitor_id')) {
+        return new Response(JSON.stringify({ responseContext: { visitorData: 'CgtKeepVisitor_99' } }), {
+          status: 200
+        })
+      }
+      if (u.includes('youtubei/v1/player')) {
+        const body = JSON.parse(opts.body)
+        seenClients.push(body.context.client.clientName)
+        if (body.context.client.clientName === 'VISIONOS') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 })
+        }
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { lengthSeconds: '180' },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                  contentLength: '7',
+                  url: `https://gv.test/android_18?expire=${Math.floor(Date.now() / 1000) + 3600}`
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      fallbackAudioUa = opts.headers['User-Agent']
+      return new Response('ANDROID', { status: 200, headers: { 'Content-Type': 'audio/mp4' } })
+    }
+
+    const rFallback = await audioHandler(new Request('https://upbeat.local/api/audio/AndFb000001?retry=1'))
+    assert.equal(rFallback.status, 200)
+    assert.equal(await rFallback.text(), 'ANDROID')
+    assert.deepEqual(seenClients, ['VISIONOS', 'ANDROID'])
+    assert.equal(fallbackAudioUa, ANDROID_UA)
+
+    // 3. JioSaavn 320kbps AAC fallback in api/audio-info.js & api/audio.js when all YT clients fail
+    let oembedCalls = 0
+    let saavnCalls = 0
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('youtubei/v1/visitor_id')) {
+        return new Response(JSON.stringify({ responseContext: { visitorData: 'CgtJioVisitor_01' } }), {
+          status: 200
+        })
+      }
+      if (u.includes('youtubei/v1/player')) {
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), {
+          status: 200
+        })
+      }
+      if (u.startsWith('https://www.youtube.com/oembed')) {
+        oembedCalls += 1
+        return new Response(
+          JSON.stringify({ title: 'Starboy (Official Video)', author_name: 'The Weeknd - Topic' }),
+          { status: 200 }
+        )
+      }
+      if (u.startsWith('https://saavn.sumit.co/api/search/songs')) {
+        saavnCalls += 1
+        return new Response(
+          JSON.stringify({
+            data: {
+              results: [
+                {
+                  name: 'Starboy (Karaoke Version)',
+                  duration: 230,
+                  artists: { primary: [{ name: 'The Weeknd' }] },
+                  downloadUrl: [{ quality: '320kbps', url: 'https://saavn.test/karaoke.mp4' }]
+                },
+                {
+                  name: 'Starboy',
+                  duration: 60,
+                  artists: { primary: [{ name: 'The Weeknd' }] },
+                  downloadUrl: [{ quality: '320kbps', url: 'https://saavn.test/wrong_dur.mp4' }]
+                },
+                {
+                  name: 'Starboy',
+                  duration: 230,
+                  artists: { primary: [{ name: 'The Weeknd' }] },
+                  downloadUrl: [
+                    { quality: '96kbps', url: 'https://saavn.test/96.mp4' },
+                    { quality: '320kbps', url: 'https://saavn.test/starboy_320.mp4' }
+                  ]
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      if (u === 'https://saavn.test/starboy_320.mp4') {
+        return new Response('SAAVN_AAC', {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mp4', 'Content-Length': '9' }
+        })
+      }
+      throw new Error(`Unexpected URL: ${u}`)
+    }
+
+    const infoFbRes = await audioInfoHandler(
+      new Request('https://upbeat.local/api/audio-info/JioFallback?expected_duration=230')
+    )
+    assert.equal(infoFbRes.status, 200)
+    const infoFbJson = await infoFbRes.json()
+    assert.equal(infoFbJson.direct_stream_url, 'https://saavn.test/starboy_320.mp4')
+    assert.equal(infoFbJson.duration, 230)
+    assert.equal(oembedCalls, 1)
+    assert.equal(saavnCalls, 1)
+
+    const audioFbRes = await audioHandler(
+      new Request(
+        'https://upbeat.local/api/audio/JioFallback?title=Starboy&artist=The%20Weeknd&expected_duration=230&retry=1'
+      )
+    )
+    assert.equal(audioFbRes.status, 200)
+    assert.equal(await audioFbRes.text(), 'SAAVN_AAC')
   } finally {
     globalThis.fetch = origFetch
   }
@@ -388,5 +679,52 @@ test('api/social supports Jam room relay, Upstash/Vercel KV REST backing, and UP
       if (v === undefined) delete process.env[k]
       else process.env[k] = v
     }
+  }
+})
+
+test('api/audio preserves 206 status on partial subrange without client Range and sets Vary: Range', async () => {
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('youtubei/v1/visitor_id')) {
+      return new Response(JSON.stringify({ responseContext: { visitorData: 'CgtEdgeVisitorPartial01' } }), { status: 200 })
+    }
+    if (u.includes('youtubei/v1/player')) {
+      return new Response(
+        JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { lengthSeconds: '190' },
+          streamingData: {
+            adaptiveFormats: [
+              {
+                itag: 140,
+                mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                contentLength: '100',
+                url: `https://gv.test/partial?expire=${Math.floor(Date.now() / 1000) + 3600}`
+              }
+            ]
+          }
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response('PART', {
+      status: 206,
+      headers: {
+        'Content-Type': 'audio/mp4',
+        'Content-Range': 'bytes 0-3/100',
+        'Content-Length': '4'
+      }
+    })
+  }
+
+  try {
+    const res = await audioHandler(new Request('https://upbeat.local/api/audio/kJQP7kiw5Fk'))
+    assert.equal(res.status, 206)
+    assert.equal(res.headers.get('Vary'), 'Range')
+    assert.equal(res.headers.get('Content-Range'), 'bytes 0-3/100')
+    assert.equal(await res.text(), 'PART')
+  } finally {
+    globalThis.fetch = origFetch
   }
 })

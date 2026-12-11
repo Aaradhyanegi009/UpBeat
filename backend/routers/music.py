@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ try:
         direct_search_youtube_music,
         format_seconds,
         get_audio_stream_url,
+        invalidate_stream_cache,
         is_valid_music_track,
         resolve_tracks_batch,
         search_youtube_single,
@@ -40,6 +42,7 @@ except ImportError:
         direct_search_youtube_music,
         format_seconds,
         get_audio_stream_url,
+        invalidate_stream_cache,
         is_valid_music_track,
         resolve_tracks_batch,
         search_youtube_single,
@@ -47,7 +50,7 @@ except ImportError:
 
 router = APIRouter()
 
-ALLOWED_INNERTUBE_ENDPOINTS = frozenset({"search", "browse", "next", "player"})
+ALLOWED_INNERTUBE_ENDPOINTS = frozenset({"search", "browse", "next", "player", "visitor_id"})
 ALLOWED_INNERTUBE_SERVICES = frozenset({"music", "youtube"})
 
 
@@ -60,7 +63,7 @@ def _get_app_version() -> str:
                 return str(ver)
     except Exception:
         pass
-    return "7.7.3"
+    return "8.0.0"
 
 
 _APP_VERSION = _get_app_version()
@@ -182,14 +185,60 @@ async def innertube_proxy_endpoint(request: Request):
 
     host = "https://www.youtube.com" if service == "youtube" else "https://music.youtube.com"
     target_url = f"{host}/youtubei/v1/{endpoint}?prettyPrint=false"
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
-        ),
-        "Referer": host,
-    }
+    ctx = body.get("context")
+    client_ctx = ctx.get("client") if isinstance(ctx, dict) else {}
+    if not isinstance(client_ctx, dict):
+        client_ctx = {}
+    client_name = str(client_ctx.get("clientName") or "").upper()
+    raw_cver = client_ctx.get("clientVersion")
+    clean_cver = str(raw_cver).strip() if isinstance(raw_cver, (str, int, float)) else ""
+    client_ver = clean_cver if re.fullmatch(r"[A-Za-z0-9._-]+", clean_cver) else "1.02"
+    if client_name == "VISIONOS":
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+            ),
+            "Origin": "https://www.youtube.com",
+            "X-Youtube-Client-Name": "101",
+            "X-Youtube-Client-Version": client_ver,
+        }
+    elif client_name == "ANDROID":
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": (
+                "com.google.android.youtube/20.10.38 "
+                "(Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip"
+            ),
+            "Origin": host,
+        }
+    elif client_name == "IOS":
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; US)",
+            "Origin": host,
+        }
+    else:
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+            ),
+            "Referer": host,
+        }
+    visitor_hdr = (
+        request.headers.get("x-goog-visitor-id")
+        or data.get("visitorData")
+        or body.get("visitorData")
+        or client_ctx.get("visitorData")
+        or ""
+    )
+    if isinstance(visitor_hdr, str):
+        clean_visitor = visitor_hdr.strip()
+        if clean_visitor and len(clean_visitor) < 1024 and re.fullmatch(r"[A-Za-z0-9_=%-]+", clean_visitor):
+            headers["X-Goog-Visitor-Id"] = clean_visitor
 
     try:
         resp = await asyncio.to_thread(
@@ -213,6 +262,8 @@ def audio_info_query_endpoint(
     title: str = "",
     artist: str = "",
     expected_duration: int = 0,
+    retry: int = 0,
+    refresh: int = 0,
 ):
     """Query-parameter alias (/api/audio-info?id=...) matching Edge audio-info handler."""
     return audio_info_endpoint(
@@ -220,15 +271,28 @@ def audio_info_query_endpoint(
         title=title,
         artist=artist,
         expected_duration=expected_duration,
+        retry=retry,
+        refresh=refresh,
     )
 
 
 @router.get("/api/audio-info/{video_id}")
-def audio_info_endpoint(video_id: str, title: str = "", artist: str = "", expected_duration: int = 0):
+def audio_info_endpoint(
+    video_id: str,
+    title: str = "",
+    artist: str = "",
+    expected_duration: int = 0,
+    retry: int = 0,
+    refresh: int = 0,
+):
     """Resolves stream availability and returns canonical proxy streaming metadata."""
     clean_id = (video_id or "").strip()
     if not VIDEO_ID_REGEX.match(clean_id):
         raise HTTPException(status_code=400, detail="Invalid 11-character YouTube video ID")
+
+    if retry or refresh:
+        invalidate_fn = resolve_main_attr("invalidate_stream_cache", invalidate_stream_cache)
+        invalidate_fn(clean_id)
 
     fn = resolve_main_attr("get_audio_stream_url", get_audio_stream_url)
     info = fn(clean_id, title=title, artist=artist, expected_duration=expected_duration)
@@ -243,6 +307,8 @@ def audio_info_endpoint(video_id: str, title: str = "", artist: str = "", expect
         q_params.append(f"artist={urllib.parse.quote(artist)}")
     if expected_duration:
         q_params.append(f"expected_duration={expected_duration}")
+    if retry or refresh:
+        q_params.append("retry=1")
     qs = f"?{'&'.join(q_params)}" if q_params else ""
     return {
         "video_id": resolved_id,

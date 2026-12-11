@@ -14,7 +14,7 @@ const { URL } = require('url')
 const DEFAULT_PORT = 48173
 const PORT_FALLBACK_COUNT = 3
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/
-const ALLOWED_INNERTUBE_ENDPOINTS = new Set(['search', 'browse', 'next', 'player'])
+const ALLOWED_INNERTUBE_ENDPOINTS = new Set(['search', 'browse', 'next', 'player', 'visitor_id'])
 const ALLOWED_SERVICES = new Set(['music', 'youtube'])
 const MAX_JSON_BODY_BYTES = 1024 * 1024 // 1 MB
 const UPSTREAM_TIMEOUT_MS = 10000 // 10 seconds
@@ -24,6 +24,9 @@ const LYRICS_CACHE_HIT_TTL_MS = 6 * 60 * 60 * 1000 // 6 hours
 const LYRICS_CACHE_MISS_TTL_MS = 5 * 60 * 1000 // 5 minutes
 const MAX_SOCIAL_KEYS = 500
 const CACHE_TTL_MS = 45 * 60 * 1000
+const VISITOR_TTL_MS = 25 * 60 * 1000
+const SAFE_VISITOR_ID_REGEX = /^[A-Za-z0-9_=%-]+$/
+const SAFE_CLIENT_VERSION_REGEX = /^[A-Za-z0-9._-]+$/
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -45,6 +48,17 @@ const MIME_TYPES = {
   '.mp4': 'video/mp4',
   '.m4a': 'audio/mp4',
   '.webm': 'audio/webm'
+}
+
+const VISIONOS_PLAYER_CLIENT = {
+  clientName: 'VISIONOS',
+  clientVersion: '1.02',
+  deviceMake: 'Apple',
+  deviceModel: 'RealityDevice17,1',
+  osName: 'visionOS',
+  osVersion: '26.5.23O471',
+  hl: 'en',
+  gl: 'US'
 }
 
 const ANDROID_PLAYER_CLIENT = {
@@ -78,13 +92,23 @@ const ANDROID_VR_CLIENT = {
   gl: 'US'
 }
 
+const VISIONOS_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+
 const ANDROID_PLAYER_UA =
   'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip'
+
+const IOS_PLAYER_UA =
+  'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; US)'
+
+const ANDROID_VR_UA =
+  'Mozilla/5.0 (Linux; Android 14; Quest 3 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/32.0.0.35.48.568434778 SamsungBrowser/4.0 Chrome/122.0.6261.119 Mobile VR Safari/537.36'
 
 const DESKTOP_CHROME_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
 
 const streamCache = new Map()
+let visitorCache = { value: '', ts: 0 }
 const socialMailbox = new Map()
 const socialPresence = new Map()
 const jamRooms = new Map()
@@ -111,7 +135,7 @@ function applyCorsHeaders(req, res) {
     }
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, HEAD, DELETE')
-  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization, Accept')
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization, Accept, X-Goog-Visitor-Id')
   res.setHeader(
     'Access-Control-Expose-Headers',
     'Content-Range, Content-Length, Accept-Ranges, Content-Disposition'
@@ -252,7 +276,317 @@ async function fetchWithTimeout(
   }
 }
 
-async function resolveStreamUrl(videoId, { bypassCache = false } = {}) {
+function resetVisitorData() {
+  visitorCache = { value: '', ts: 0 }
+}
+
+async function fetchVisitorData(forceRefresh = false) {
+  if (forceRefresh) {
+    resetVisitorData()
+  } else if (visitorCache.value && Date.now() - visitorCache.ts < VISITOR_TTL_MS) {
+    return visitorCache.value
+  }
+
+  let vidCleanup = () => {}
+  try {
+    const vidRes = await fetchWithTimeout(
+      'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': VISIONOS_UA,
+          Origin: 'https://www.youtube.com',
+          'X-Youtube-Client-Name': '101',
+          'X-Youtube-Client-Version': VISIONOS_PLAYER_CLIENT.clientVersion
+        },
+        body: JSON.stringify({
+          context: { client: VISIONOS_PLAYER_CLIENT }
+        })
+      },
+      5000
+    )
+    vidCleanup = vidRes.cleanup
+    if (vidRes.resp.ok) {
+      const data = await vidRes.resp.json()
+      const vd =
+        typeof data?.responseContext?.visitorData === 'string'
+          ? data.responseContext.visitorData.trim()
+          : ''
+      if (vd) {
+        visitorCache = { value: vd, ts: Date.now() }
+        return vd
+      }
+    }
+  } catch {
+    // Fall back to sw.js_data or empty string
+  } finally {
+    vidCleanup()
+  }
+
+  let swCleanup = () => {}
+  try {
+    const swRes = await fetchWithTimeout(
+      'https://www.youtube.com/sw.js_data',
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': VISIONOS_UA,
+          Origin: 'https://www.youtube.com'
+        }
+      },
+      5000
+    )
+    swCleanup = swRes.cleanup
+    if (swRes.resp.ok) {
+      const text = await swRes.resp.text()
+      const match = text.match(/Cgt[a-zA-Z0-9_-]{10,}/)
+      if (match?.[0]) {
+        visitorCache = { value: match[0], ts: Date.now() }
+        return match[0]
+      }
+    }
+  } catch {
+    // Fail open
+  } finally {
+    swCleanup()
+  }
+
+  return ''
+}
+
+function pickBestAudioFormat(adaptiveFormats = [], progressiveFormats = []) {
+  const adaptive = adaptiveFormats.filter((f) => f?.url && (f.mimeType || '').startsWith('audio/'))
+  const progressive = progressiveFormats.filter((f) => f?.url)
+  const nonHeM4a = adaptive
+    .filter(
+      (f) =>
+        (f.mimeType || '').includes('audio/mp4') &&
+        f.itag !== 139 &&
+        f.itag !== 599 &&
+        !(f.mimeType || '').includes('mp4a.40.5')
+    )
+    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))
+
+  return (
+    progressive.find((f) => f.itag === 18) ||
+    progressive[0] ||
+    nonHeM4a.find((f) => f.itag === 140) ||
+    nonHeM4a.find((f) => (f.mimeType || '').includes('mp4a.40.2')) ||
+    nonHeM4a[0] ||
+    adaptive.find((f) => f.itag === 251) ||
+    adaptive.find(
+      (f) => f.itag !== 139 && f.itag !== 599 && !(f.mimeType || '').includes('mp4a.40.5')
+    ) ||
+    adaptive[0] ||
+    null
+  )
+}
+
+function buildJioSaavnQuery(cleanTitle, cleanArtist) {
+  const stripped = cleanTitle
+    .replace(
+      /(\(|\[)\s*(official\s*(music\s*)?video|official\s*audio|lyric(s)?(\s*video)?|audio|hd|4k|hq|visualizer|full\s*video|full\s*song)\s*(\)|\])/gi,
+      ''
+    )
+    .trim()
+  const searchTitle = stripped || cleanTitle
+  let searchArtist = cleanArtist.replace(/\s*-\s*Topic$|VEVO$/i, '').trim()
+  if (['jusa music', 'unknown artist', 'unknown'].includes(searchArtist.toLowerCase())) {
+    searchArtist = ''
+  }
+  const query = (
+    searchArtist && searchTitle.toLowerCase().includes(searchArtist.toLowerCase())
+      ? searchTitle
+      : `${searchTitle} ${searchArtist}`
+  ).trim()
+  return { query, searchTitle, searchArtist }
+}
+
+async function resolveJioSaavnFallback({ videoId, title = '', artist = '', expectedDuration = 0 }) {
+  let cleanTitle = String(title || '').trim()
+  let cleanArtist = String(artist || '').trim()
+
+  if (!cleanTitle && videoId) {
+    let oeCleanup = () => {}
+    try {
+      const oeRes = await fetchWithTimeout(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(
+          `https://www.youtube.com/watch?v=${videoId}`
+        )}&format=json`,
+        {
+          method: 'GET',
+          headers: { 'User-Agent': VISIONOS_UA }
+        },
+        4500
+      )
+      oeCleanup = oeRes.cleanup
+      if (oeRes.resp.ok) {
+        const oeData = await oeRes.resp.json()
+        cleanTitle = String(oeData?.title || '').trim()
+        if (!cleanArtist) {
+          cleanArtist = String(oeData?.author_name || '')
+            .replace(/\s*-\s*Topic$/i, '')
+            .trim()
+        }
+      }
+    } catch {
+      // Ignore oembed errors
+    } finally {
+      oeCleanup()
+    }
+  }
+
+  if (!cleanTitle) return null
+
+  const { query, searchTitle, searchArtist } = buildJioSaavnQuery(cleanTitle, cleanArtist)
+  if (!query) return null
+
+  const qLower = query.toLowerCase()
+  const avoidWords = [
+    'karaoke',
+    'instrumental',
+    'tribute',
+    '8-bit',
+    'lullaby',
+    'ringtone',
+    'nightcore',
+    'slowed',
+    'reverb',
+    'sped up'
+  ]
+  const activeAvoid = avoidWords.filter((w) => !qLower.includes(w))
+  const stopWords = new Set(['official', 'audio', 'video', 'lyrics', 'lyric', 'full'])
+  const titleWords = (searchTitle.toLowerCase().match(/[a-z0-9]+/g) || []).filter(
+    (w) => w.length > 2 && !stopWords.has(w)
+  )
+  const artistWords = (searchArtist.toLowerCase().match(/[a-z0-9]+/g) || []).filter(
+    (w) => w.length > 2
+  )
+  const searchArtistFlat = searchArtist.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const expDur = Number(expectedDuration || 0)
+
+  let srCleanup = () => {}
+  try {
+    const srRes = await fetchWithTimeout(
+      `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+      {
+        method: 'GET',
+        headers: { 'User-Agent': VISIONOS_UA }
+      },
+      5000
+    )
+    srCleanup = srRes.cleanup
+    if (!srRes.resp.ok) return null
+    const srJson = await srRes.resp.json()
+    const results = srJson?.data?.results || []
+
+    for (const s of results) {
+      const sName = String(s?.name || '').toLowerCase()
+      const sLabel = String(s?.label || '').toLowerCase()
+      const sArtists = (s?.artists?.primary || []).map((a) => a?.name || '').join(' ').toLowerCase()
+      const combined = `${sName} ${sLabel} ${sArtists}`
+      const combinedFlat = combined.replace(/[^a-z0-9]/g, '')
+
+      if (activeAvoid.some((w) => combined.includes(w))) continue
+      if (titleWords.length > 0 && !titleWords.slice(0, 2).every((w) => combined.includes(w))) {
+        continue
+      }
+      if (
+        artistWords.length > 0 &&
+        !artistWords.some((w) => combined.includes(w)) &&
+        !(searchArtistFlat.length > 2 && combinedFlat.includes(searchArtistFlat))
+      ) {
+        continue
+      }
+
+      const sDur = Number(s?.duration || 0)
+      if (sDur < 65 && expDur > 75) continue
+      if (expDur > 45 && Math.abs(sDur - expDur) > Math.max(45, expDur * 0.35)) continue
+
+      const dlUrls = Array.isArray(s?.downloadUrl) ? s.downloadUrl : []
+      const bestDl =
+        dlUrls.find((d) => String(d?.quality || '').includes('320') && d?.url) ||
+        [...dlUrls].reverse().find((d) => d?.url)
+      if (bestDl?.url) {
+        return {
+          streamUrl: bestDl.url,
+          userAgent: VISIONOS_UA,
+          mimeType: 'audio/mp4',
+          contentLength: null,
+          duration: sDur > 0 ? sDur : expDur,
+          video_id: videoId,
+          ts: Date.now()
+        }
+      }
+    }
+  } catch {
+    // Ignore JioSaavn errors
+  } finally {
+    srCleanup()
+  }
+
+  return null
+}
+
+function buildInnertubeHeaders(req, host, payload, postBody) {
+  const client =
+    postBody?.context?.client && typeof postBody.context.client === 'object'
+      ? postBody.context.client
+      : {}
+  const clientName = String(client.clientName || '').trim().toUpperCase()
+
+  const rawHeaderVisitor = req.headers['x-goog-visitor-id']
+  const headerVisitor = Array.isArray(rawHeaderVisitor) ? rawHeaderVisitor[0] : rawHeaderVisitor
+  const rawVisitor = [headerVisitor, payload?.visitorData, postBody?.visitorData, client?.visitorData].find(
+    (v) => typeof v === 'string' && SAFE_VISITOR_ID_REGEX.test(v.trim())
+  )
+  const visitorId = rawVisitor ? rawVisitor.trim() : ''
+
+  if (clientName === 'VISIONOS') {
+    const rawVersion = typeof client.clientVersion === 'string' ? client.clientVersion.trim() : ''
+    const clientVersion = SAFE_CLIENT_VERSION_REGEX.test(rawVersion) ? rawVersion : '1.02'
+    return {
+      'Content-Type': 'application/json',
+      'User-Agent': VISIONOS_UA,
+      Origin: 'https://www.youtube.com',
+      'X-Youtube-Client-Name': '101',
+      'X-Youtube-Client-Version': clientVersion,
+      ...(visitorId ? { 'X-Goog-Visitor-Id': visitorId } : {})
+    }
+  }
+
+  if (clientName === 'ANDROID') {
+    return {
+      'Content-Type': 'application/json',
+      'User-Agent': ANDROID_PLAYER_UA,
+      Origin: host,
+      ...(visitorId ? { 'X-Goog-Visitor-Id': visitorId } : {})
+    }
+  }
+
+  if (clientName === 'IOS') {
+    return {
+      'Content-Type': 'application/json',
+      'User-Agent': IOS_PLAYER_UA,
+      Origin: host,
+      ...(visitorId ? { 'X-Goog-Visitor-Id': visitorId } : {})
+    }
+  }
+
+  return {
+    'Content-Type': 'application/json',
+    'User-Agent': DESKTOP_CHROME_UA,
+    Origin: host,
+    Referer: host,
+    ...(visitorId ? { 'X-Goog-Visitor-Id': visitorId } : {})
+  }
+}
+
+async function resolveStreamUrl(
+  videoId,
+  { bypassCache = false, title = '', artist = '', expectedDuration = 0 } = {}
+) {
   if (!videoId || !VIDEO_ID_REGEX.test(videoId)) return null
 
   if (!bypassCache) {
@@ -268,37 +602,59 @@ async function resolveStreamUrl(videoId, { bypassCache = false } = {}) {
     }
   } else {
     streamCache.delete(videoId)
+    resetVisitorData()
   }
 
+  let visitorData = await fetchVisitorData(false)
+  let metaTitle = String(title || '').trim()
+  let metaArtist = String(artist || '').trim()
+  let metaDuration = Number(expectedDuration || 0) || 0
+
   const clients = [
+    {
+      client: VISIONOS_PLAYER_CLIENT,
+      userAgent: VISIONOS_UA,
+      isVisionOs: true
+    },
     {
       client: ANDROID_PLAYER_CLIENT,
       userAgent: ANDROID_PLAYER_UA
     },
     {
       client: IOS_PLAYER_CLIENT,
-      userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; US)'
+      userAgent: IOS_PLAYER_UA
     },
     {
       client: ANDROID_VR_CLIENT,
-      userAgent:
-        'Mozilla/5.0 (Linux; Android 14; Quest 3 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/32.0.0.35.48.568434778 SamsungBrowser/4.0 Chrome/122.0.6261.119 Mobile VR Safari/537.36'
+      userAgent: ANDROID_VR_UA
     }
   ]
 
-  for (const { client, userAgent } of clients) {
+  const callPlayer = async (spec, currentVisitor) => {
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': spec.userAgent
+    }
+    let clientPayload = spec.client
+    if (spec.isVisionOs) {
+      headers.Origin = 'https://www.youtube.com'
+      headers['X-Youtube-Client-Name'] = '101'
+      headers['X-Youtube-Client-Version'] = VISIONOS_PLAYER_CLIENT.clientVersion
+      if (currentVisitor) {
+        headers['X-Goog-Visitor-Id'] = currentVisitor
+        clientPayload = { ...spec.client, visitorData: currentVisitor }
+      }
+    }
+
     let cleanup = () => {}
     try {
       const result = await fetchWithTimeout(
         'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': userAgent
-          },
+          headers,
           body: JSON.stringify({
-            context: { client },
+            context: { client: clientPayload },
             videoId,
             contentCheckOk: true,
             racyCheckOk: true
@@ -309,29 +665,45 @@ async function resolveStreamUrl(videoId, { bypassCache = false } = {}) {
       cleanup = result.cleanup
       const resp = result.resp
 
-      if (!resp.ok) continue
+      if (!resp.ok) return null
       const data = await resp.json()
+      if (data?.videoDetails?.title && !metaTitle) metaTitle = String(data.videoDetails.title).trim()
+      if (data?.videoDetails?.author && !metaArtist) metaArtist = String(data.videoDetails.author).trim()
+      if (!metaDuration && Number(data?.videoDetails?.lengthSeconds || 0) > 0) {
+        metaDuration = Number(data.videoDetails.lengthSeconds)
+      }
+      return data
+    } finally {
+      cleanup()
+    }
+  }
+
+  for (const spec of clients) {
+    try {
+      let data = await callPlayer(spec, visitorData)
+      if (!data) continue
+
+      if (spec.isVisionOs && data?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+        const freshVisitor = await fetchVisitorData(true)
+        if (freshVisitor || visitorData) {
+          visitorData = freshVisitor
+          data = await callPlayer(spec, visitorData)
+          if (!data) continue
+        }
+      }
+
       if (data?.playabilityStatus?.status !== 'OK') continue
 
-      const adaptive = (data?.streamingData?.adaptiveFormats || []).filter(
-        (f) => f.url && (f.mimeType || '').startsWith('audio/')
+      const chosen = pickBestAudioFormat(
+        data?.streamingData?.adaptiveFormats || [],
+        data?.streamingData?.formats || []
       )
-      const progressive = (data?.streamingData?.formats || []).filter((f) => f.url)
-
-      const chosen =
-        progressive.find((f) => f.itag === 18) ||
-        progressive[0] ||
-        adaptive.find((f) => f.itag === 140) ||
-        adaptive.find((f) => (f.mimeType || '').includes('mp4a.40.2')) ||
-        adaptive.find((f) => f.itag === 251) ||
-        adaptive[0] ||
-        null
 
       if (chosen?.url) {
         const rawMime = chosen.mimeType ? chosen.mimeType.split(';')[0] : 'audio/mp4'
         const entry = {
           streamUrl: chosen.url,
-          userAgent,
+          userAgent: spec.userAgent,
           mimeType: rawMime.includes('mp4') ? 'audio/mp4' : rawMime,
           contentLength: chosen.contentLength ? Number(chosen.contentLength) : null,
           duration:
@@ -345,10 +717,20 @@ async function resolveStreamUrl(videoId, { bypassCache = false } = {}) {
       }
     } catch {
       // Try next player client
-    } finally {
-      cleanup()
     }
   }
+
+  const fallback = await resolveJioSaavnFallback({
+    videoId,
+    title: metaTitle,
+    artist: metaArtist,
+    expectedDuration: metaDuration
+  })
+  if (fallback?.streamUrl) {
+    setStreamCacheEntry(videoId, fallback)
+    return fallback
+  }
+
   return null
 }
 
@@ -374,7 +756,18 @@ function makeContentDisposition(filename) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(clean)}`
 }
 
-async function proxyUpstreamMedia({ videoId, req, res, rangeHeader = null, extraHeaders = {}, errorAsJson = false }) {
+async function proxyUpstreamMedia({
+  videoId,
+  req,
+  res,
+  rangeHeader = null,
+  extraHeaders = {},
+  errorAsJson = false,
+  bypassCache = false,
+  title = '',
+  artist = '',
+  expectedDuration = 0
+}) {
   const sendNotFound = (msg) => {
     if (errorAsJson) sendJson(res, 404, { error: msg })
     else {
@@ -383,7 +776,7 @@ async function proxyUpstreamMedia({ videoId, req, res, rangeHeader = null, extra
     }
   }
 
-  let stream = await resolveStreamUrl(videoId)
+  let stream = await resolveStreamUrl(videoId, { bypassCache, title, artist, expectedDuration })
   if (!stream?.streamUrl) {
     sendNotFound('Stream not found')
     return
@@ -424,8 +817,14 @@ async function proxyUpstreamMedia({ videoId, req, res, rangeHeader = null, extra
       try { await handle.resp.body?.cancel?.() } catch {}
       handle.cleanup()
       streamCache.delete(videoId)
+      resetVisitorData()
 
-      stream = await resolveStreamUrl(videoId, { bypassCache: true })
+      stream = await resolveStreamUrl(videoId, {
+        bypassCache: true,
+        title,
+        artist,
+        expectedDuration
+      })
       if (!stream?.streamUrl) {
         sendNotFound('Audio stream expired and could not be refreshed')
         return
@@ -434,6 +833,10 @@ async function proxyUpstreamMedia({ videoId, req, res, rangeHeader = null, extra
     }
 
     const upstreamResp = handle.resp
+    if (upstreamResp.status === 403 || upstreamResp.status === 410) {
+      streamCache.delete(videoId)
+      resetVisitorData()
+    }
     const resHeaders = {
       'Content-Type': upstreamResp.headers.get('content-type') || stream.mimeType || 'audio/mp4',
       'Accept-Ranges': 'bytes',
@@ -442,7 +845,9 @@ async function proxyUpstreamMedia({ videoId, req, res, rangeHeader = null, extra
 
     const cr = upstreamResp.headers.get('content-range')
     if (cr) resHeaders['Content-Range'] = cr
-    const cl = upstreamResp.headers.get('content-length') || (stream.contentLength ? String(stream.contentLength) : '')
+    const cl =
+      upstreamResp.headers.get('content-length') ||
+      (upstreamResp.status === 200 && stream.contentLength ? String(stream.contentLength) : '')
     if (cl) resHeaders['Content-Length'] = cl
 
     res.writeHead(upstreamResp.status, resHeaders)
@@ -501,10 +906,12 @@ async function proxyUpstreamMedia({ videoId, req, res, rangeHeader = null, extra
 }
 
 function startServer(options = {}) {
+  resetVisitorData()
+  streamCache.clear()
   const staticDir = path.resolve(options.staticDir || path.join(__dirname, '../frontend/dist'))
   const staticPrefix = staticDir.endsWith(path.sep) ? staticDir : `${staticDir}${path.sep}`
   const userDataDir = options.userDataDir || path.join(__dirname, 'userData')
-  const version = options.version || '7.7.3'
+  const version = options.version || '8.0.0'
 
   if (!fs.existsSync(userDataDir)) {
     try { fs.mkdirSync(userDataDir, { recursive: true }) } catch {}
@@ -614,11 +1021,7 @@ function startServer(options = {}) {
           targetUrl,
           {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'User-Agent': DESKTOP_CHROME_UA,
-              Referer: host
-            },
+            headers: buildInnertubeHeaders(req, host, payload, postBody),
             body: JSON.stringify(postBody)
           },
           UPSTREAM_TIMEOUT_MS
@@ -746,15 +1149,35 @@ function startServer(options = {}) {
         return
       }
 
-      const stream = await resolveStreamUrl(videoId)
+      const bypassCache =
+        parsedUrl.searchParams.get('retry') === '1' ||
+        parsedUrl.searchParams.get('refresh') === '1'
+      const title = (parsedUrl.searchParams.get('title') || '').trim()
+      const artist = (parsedUrl.searchParams.get('artist') || '').trim()
+      const expectedDuration =
+        Number(parsedUrl.searchParams.get('expected_duration') || parsedUrl.searchParams.get('duration') || 0) ||
+        0
+
+      const stream = await resolveStreamUrl(videoId, {
+        bypassCache,
+        title,
+        artist,
+        expectedDuration
+      })
       if (stream) {
+        const fwdParams = new URLSearchParams()
+        for (const key of ['title', 'artist', 'expected_duration']) {
+          const val = parsedUrl.searchParams.get(key)
+          if (val) fwdParams.set(key, val)
+        }
+        const qs = fwdParams.toString() ? `?${fwdParams.toString()}` : ''
         sendJson(res, 200, {
           ok: true,
           video_id: videoId,
           duration: stream.duration,
           mimeType: stream.mimeType,
           contentLength: stream.contentLength,
-          url: `/api/audio/${videoId}`
+          url: `/api/audio/${videoId}${qs}`
         })
       } else {
         sendJson(res, 404, { error: 'Audio stream unavailable' })
@@ -762,20 +1185,40 @@ function startServer(options = {}) {
       return
     }
 
-    // 4. /api/audio/:id (GET/HEAD audio stream proxy with Range & 403 invalidation)
-    if (pathname.startsWith('/api/audio/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      const videoId = pathname.slice('/api/audio/'.length).trim()
+    // 4. /api/audio/:id or /api/audio?id=... (GET/HEAD audio stream proxy with Range, ?retry=1 & 403 invalidation)
+    if (
+      (pathname === '/api/audio' || pathname.startsWith('/api/audio/')) &&
+      (req.method === 'GET' || req.method === 'HEAD')
+    ) {
+      let videoId = parsedUrl.searchParams.get('id') || parsedUrl.searchParams.get('video_id') || ''
+      if (!videoId && pathname.startsWith('/api/audio/')) {
+        videoId = pathname.slice('/api/audio/'.length)
+      }
+      videoId = String(videoId).trim()
       if (!VIDEO_ID_REGEX.test(videoId)) {
         res.writeHead(400, { 'Content-Type': 'text/plain' })
         res.end('Invalid video ID')
         return
       }
 
+      const bypassCache =
+        parsedUrl.searchParams.get('retry') === '1' ||
+        parsedUrl.searchParams.get('refresh') === '1'
+      const title = (parsedUrl.searchParams.get('title') || '').trim()
+      const artist = (parsedUrl.searchParams.get('artist') || '').trim()
+      const expectedDuration =
+        Number(parsedUrl.searchParams.get('expected_duration') || parsedUrl.searchParams.get('duration') || 0) ||
+        0
+
       await proxyUpstreamMedia({
         videoId,
         req,
         res,
-        rangeHeader: req.headers.range || null
+        rangeHeader: req.headers.range || null,
+        bypassCache,
+        title,
+        artist,
+        expectedDuration
       })
       return
     }
@@ -788,15 +1231,25 @@ function startServer(options = {}) {
         return
       }
 
-      const title = parsedUrl.searchParams.get('title') || 'Track'
-      const artist = parsedUrl.searchParams.get('artist') || ''
-      const filename = sanitizeDownloadFilename(title, artist)
+      const rawTitle = (parsedUrl.searchParams.get('title') || '').trim()
+      const artist = (parsedUrl.searchParams.get('artist') || '').trim()
+      const expectedDuration =
+        Number(parsedUrl.searchParams.get('expected_duration') || parsedUrl.searchParams.get('duration') || 0) ||
+        0
+      const bypassCache =
+        parsedUrl.searchParams.get('retry') === '1' ||
+        parsedUrl.searchParams.get('refresh') === '1'
+      const filename = sanitizeDownloadFilename(rawTitle || 'Track', artist)
 
       await proxyUpstreamMedia({
         videoId,
         req,
         res,
         rangeHeader: req.headers.range || null,
+        bypassCache,
+        title: rawTitle,
+        artist,
+        expectedDuration,
         extraHeaders: {
           'Content-Disposition': makeContentDisposition(filename),
           'Cache-Control': 'public, max-age=3600'

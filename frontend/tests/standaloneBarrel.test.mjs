@@ -6,6 +6,8 @@ import {
   parseDurationText,
   getAudioSource,
   getCachedAudioSource,
+  invalidateCachedAudioSource,
+  resolveStandaloneAudio,
   prewarmTrack
 } from '../src/services/audioResolver.js'
 import { generateWithDirectGemini } from '../src/services/geminiClient.js'
@@ -211,6 +213,169 @@ test('prewarmTrack(track) pre-resolves full source, deduplicates in-flight/cache
     assert.equal(await prewarmTrack('bad'), null)
     assert.equal(getCachedAudioSource('nonexistent1'), null)
   } finally {
+    globalThis.fetch = prevFetch
+    resetStorage()
+  }
+})
+
+test('resolveStandaloneAudio uses VISIONOS with visitorData, refreshes on LOGIN_REQUIRED, and preserves headers via CapacitorHttp', async () => {
+  const capCalls = []
+  const vid = 'zVision0s01'
+
+  try {
+    await withWindowStub(async () => {
+      globalThis.window.Capacitor = {
+        isNativePlatform: () => true,
+        Plugins: {
+          CapacitorHttp: {
+            request: async (opts) => {
+              capCalls.push(opts)
+              const url = String(opts.url)
+              if (url.includes('/youtubei/v1/visitor_id')) {
+                const count = capCalls.filter((c) => c.url.includes('visitor_id')).length
+                return {
+                  status: 200,
+                  headers: {},
+                  data: { responseContext: { visitorData: `CgtVisitorToken000${count}` } }
+                }
+              }
+              if (url.includes('/youtubei/v1/player')) {
+                const playerCalls = capCalls.filter((c) => c.url.includes('/player')).length
+                if (playerCalls === 1) {
+                  return {
+                    status: 200,
+                    headers: {},
+                    data: { playabilityStatus: { status: 'LOGIN_REQUIRED' } }
+                  }
+                }
+                return {
+                  status: 200,
+                  headers: {},
+                  data: {
+                    playabilityStatus: { status: 'OK' },
+                    videoDetails: { lengthSeconds: '198', title: 'Vision Track', author: 'Test Artist' },
+                    streamingData: {
+                      adaptiveFormats: [
+                        {
+                          itag: 140,
+                          mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                          bitrate: 128000,
+                          url: 'https://gv.test/visionos140.m4a?expire=9999999999'
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+              if (url.includes('https://gv.test/visionos140.m4a') && opts.method === 'HEAD') {
+                return { status: 200, headers: {}, data: '' }
+              }
+              return { status: 404, headers: {}, data: '' }
+            }
+          }
+        }
+      }
+
+      const res = await resolveStandaloneAudio(vid, { title: 'Vision Track', artist: 'Test Artist', duration_text: '3:18' }, { bypassCache: true })
+      assert.equal(res?.url, 'https://gv.test/visionos140.m4a?expire=9999999999')
+      assert.equal(res?.duration, 198)
+    })
+
+    const playerReqs = capCalls.filter((c) => c.url.includes('/youtubei/v1/player'))
+    assert.equal(playerReqs.length, 2)
+    assert.equal(playerReqs[0].headers.Origin, 'https://www.youtube.com')
+    assert.match(playerReqs[0].headers['User-Agent'], /Macintosh/)
+    assert.match(playerReqs[1].headers['X-Goog-Visitor-Id'], /^CgtVisitorToken000/)
+    const headReq = capCalls.find((c) => c.method === 'HEAD')
+    assert.ok(headReq)
+    assert.match(headReq.headers['User-Agent'], /Macintosh/)
+  } finally {
+    invalidateCachedAudioSource(vid)
+    resetStorage()
+  }
+})
+
+test('resolveStandaloneAudio falls back to JioSaavn m4a and getAudioSource deduplicates + expires stale entries', async () => {
+  const prevFetch = globalThis.fetch
+  const vid = 'saavnFb0001'
+  const dedupeVid = 'dedupe00001'
+  let resolveInfoFetch
+  const infoPending = new Promise((r) => { resolveInfoFetch = r })
+  let infoCalls = 0
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes('/api/innertube')) {
+      const parsed = JSON.parse(init?.body || '{}')
+      if (parsed.endpoint === 'visitor_id') {
+        return new Response(JSON.stringify({ responseContext: { visitorData: 'CgtWebVisitor0001' } }), { status: 200 })
+      }
+      if (parsed.endpoint === 'player') {
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    }
+    if (u.includes('saavn.sumit.co/api/search/songs')) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            results: [
+              {
+                name: 'Baby Shark',
+                duration: 136,
+                artists: { primary: [{ name: 'Pinkfong' }] },
+                downloadUrl: [
+                  { quality: '96kbps', url: 'https://aac.saavncdn.com/low.mp4' },
+                  { quality: '320kbps', url: 'https://aac.saavncdn.com/high.mp4?expire=1' }
+                ]
+              }
+            ]
+          }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (u.includes(`/api/audio-info/${dedupeVid}`)) {
+      infoCalls++
+      await infoPending
+      return new Response(JSON.stringify({ url: `http://localhost:8000/api/audio/${dedupeVid}`, duration: 200 }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 404 })
+  }
+
+  try {
+    await withWindowStub(async () => {
+      const fb = await resolveStandaloneAudio(vid, { title: 'Baby Shark', artist: 'Pinkfong', duration_text: '2:16' }, { bypassCache: true })
+      assert.equal(fb?.url, 'https://aac.saavncdn.com/high.mp4?expire=1')
+      // Expired ?expire=1 parameter must fail cache lookup immediately
+      assert.equal(getCachedAudioSource(vid), null)
+
+      globalThis.localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+      const p1 = getAudioSource(dedupeVid, { title: 'Dedupe Song', artist: 'Artist' })
+      const p2 = getAudioSource(dedupeVid, { title: 'Dedupe Song', artist: 'Artist' })
+      resolveInfoFetch()
+      const [r1, r2] = await Promise.all([p1, p2])
+      assert.equal(infoCalls, 1)
+      assert.equal(r1?.url, r2?.url)
+
+      // bypassCache sends retry=1 directly to /api/audio-info so Edge/backend caches bypass stale streams
+      const seenRetryUrls = []
+      const prev2 = globalThis.fetch
+      globalThis.fetch = async (url) => {
+        seenRetryUrls.push(String(url))
+        return new Response(JSON.stringify({ url: `http://localhost:8000/api/audio/${dedupeVid}?retry=1`, duration: 200 }), { status: 200 })
+      }
+      try {
+        const retried = await getAudioSource(dedupeVid, { title: 'Dedupe Song', artist: 'Artist' }, { bypassCache: true })
+        assert.match(seenRetryUrls[0], /\/api\/audio-info\/dedupe00001\?.*retry=1/)
+        assert.match(retried?.url || '', /retry=1/)
+      } finally {
+        globalThis.fetch = prev2
+      }
+    })
+  } finally {
+    invalidateCachedAudioSource(vid)
+    invalidateCachedAudioSource(dedupeVid)
     globalThis.fetch = prevFetch
     resetStorage()
   }

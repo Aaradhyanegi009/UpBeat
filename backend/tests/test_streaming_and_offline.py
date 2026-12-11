@@ -305,6 +305,289 @@ class TestStreamingAndOffline(unittest.TestCase):
         # All 3 consecutive 64KB WKWebView range requests share ONE upstream 1MB fetch
         self.assertEqual(upstream_ranges, [f"bytes=0-{chunk_sz - 1}"])
 
+    def test_retry_query_invalidates_stream_and_window_caches(self):
+        vid = "vLTajJOv-s4"
+        stale_payload = b"stale" * 64
+        fresh_payload = b"fresh" * 64
+        _STREAM_CACHE[vid] = {
+            "url": "https://redirector.googlevideo.com/stale",
+            "mime": "audio/mp4",
+            "clen": len(stale_payload),
+            "ua": "OLD-UA",
+            "duration": 180,
+        }
+        offline_mod._PARTIAL_WINDOW_CACHE[(vid, 0)] = (
+            "https://redirector.googlevideo.com/stale",
+            stale_payload,
+        )
+        fresh_info = {
+            "url": "https://redirector.googlevideo.com/fresh",
+            "mime": "audio/mp4",
+            "clen": len(fresh_payload),
+            "ua": "NEW-UA",
+            "duration": 180,
+        }
+        calls = []
+
+        def fake_lookup(video_id, title="", artist="", expected_duration=0):
+            calls.append(video_id)
+            _STREAM_CACHE[video_id] = dict(fresh_info)
+            return dict(fresh_info)
+
+        seen_urls = []
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            seen_urls.append(url)
+            return _FakeUpstreamResponse(206, chunks=[fresh_payload])
+
+        with patch.object(main_mod, "get_audio_stream_url", side_effect=fake_lookup), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            res = self.client.get(
+                f"/api/audio/{vid}?retry=1",
+                headers={"Range": f"bytes=0-{len(fresh_payload) - 1}"},
+            )
+
+        self.assertEqual(res.status_code, 206)
+        self.assertEqual(res.content, fresh_payload)
+        self.assertEqual(calls, [vid])
+        self.assertEqual(seen_urls, ["https://redirector.googlevideo.com/fresh"])
+        self.assertNotIn((vid, 0), offline_mod._PARTIAL_WINDOW_CACHE)
+
+    def test_multichunk_truncation_omits_content_length_and_avoids_local_protocol_error(self):
+        vid = "dQw4w9WgXcQ"
+        chunk_sz = offline_mod._STREAM_CHUNK_BYTES
+        first_chunk = b"a" * chunk_sz
+        stream_info = {
+            "url": "https://redirector.googlevideo.com/truncated",
+            "mime": "audio/mp4",
+            "clen": chunk_sz * 2 + 12345,
+            "ua": "TEST-UA",
+            "duration": 212,
+        }
+        _STREAM_CACHE[vid] = dict(stream_info)
+        call_count = 0
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return _FakeUpstreamResponse(206, chunks=[first_chunk])
+            # Subsequent upstream chunks drop with 403/502 (mid-stream expiry)
+            return _FakeUpstreamResponse(403, chunks=[])
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=stream_info), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            res = self.client.get(
+                f"/api/audio/{vid}",
+                headers={"Range": f"bytes=0-{chunk_sz * 2 - 1}"},
+            )
+
+        self.assertEqual(res.status_code, 206)
+        self.assertNotIn("content-length", {k.lower(): v for k, v in res.headers.items()})
+        self.assertEqual(res.content, first_chunk)
+
+    def test_stream_resolver_excludes_hls_and_webm_and_coalesces_concurrent_calls(self):
+        import threading
+        import backend.yt.stream_resolver as sr
+
+        vid = "kJQP7kiw5Fk"
+        _STREAM_CACHE.pop(vid, None)
+        sr._RESOLVE_LOCKS.pop(vid, None)
+
+        self.assertFalse(
+            sr._is_direct_mp4_or_m4a_format(
+                {"protocol": "m3u8_native", "ext": "m4a", "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/x.m3u8"}
+            )
+        )
+        self.assertFalse(
+            sr._is_direct_mp4_or_m4a_format(
+                {"protocol": "https", "ext": "webm", "mimeType": "audio/webm", "url": "https://gv.test/audio.webm"}
+            )
+        )
+        self.assertTrue(
+            sr._is_direct_mp4_or_m4a_format(
+                {"protocol": "https", "ext": "m4a", "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "url": "https://gv.test/audio.m4a"}
+            )
+        )
+
+        extract_calls = 0
+        barrier = threading.Barrier(2)
+
+        class _SlowFakeYdl:
+            def extract_info(self, url, download=False):
+                nonlocal extract_calls
+                extract_calls += 1
+                return {
+                    "title": "Despacito",
+                    "uploader": "Luis Fonsi",
+                    "duration": 281,
+                    "formats": [
+                        {
+                            "format_id": "251",
+                            "ext": "webm",
+                            "acodec": "opus",
+                            "mimeType": "audio/webm",
+                            "url": "https://gv.test/opus.webm",
+                        },
+                        {
+                            "format_id": "93",
+                            "protocol": "m3u8_native",
+                            "ext": "mp4",
+                            "acodec": "mp4a.40.2",
+                            "url": "https://manifest.googlevideo.com/hls.m3u8",
+                        },
+                        {
+                            "format_id": "140",
+                            "protocol": "https",
+                            "ext": "m4a",
+                            "acodec": "mp4a.40.2",
+                            "filesize": 4567890,
+                            "url": "https://gv.test/direct140.m4a",
+                        },
+                    ],
+                }
+
+        results = []
+
+        def run_worker():
+            barrier.wait(timeout=3)
+            results.append(sr.get_audio_stream_url(vid))
+
+        with patch.dict(os.environ, {"VERCEL": ""}), patch.object(sr, "_get_ydl", return_value=_SlowFakeYdl()):
+            t1 = threading.Thread(target=run_worker)
+            t2 = threading.Thread(target=run_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(extract_calls, 1)
+        self.assertEqual(results[0]["url"], "https://gv.test/direct140.m4a")
+        self.assertEqual(results[1]["url"], "https://gv.test/direct140.m4a")
+
+    def test_midchunk_request_exception_resumes_from_yielded_offset_without_duplicate_bytes(self):
+        import requests as ext_requests
+
+        vid = "dQw4w9WgXcQ"
+        chunk_sz = offline_mod._STREAM_CHUNK_BYTES
+        first_chunk = b"A" * chunk_sz
+        total_len = chunk_sz + 8
+        old_info = {
+            "url": "https://redirector.googlevideo.com/old",
+            "mime": "audio/mp4",
+            "clen": total_len,
+            "ua": "OLD-UA",
+            "duration": 212,
+        }
+        new_info = {
+            "url": "https://redirector.googlevideo.com/new",
+            "mime": "audio/mp4",
+            "clen": total_len,
+            "ua": "NEW-UA",
+            "duration": 212,
+        }
+        _STREAM_CACHE[vid] = dict(old_info)
+        seen_ranges = []
+
+        class _PartialErrorResp:
+            status_code = 206
+            headers = {}
+
+            def iter_content(self, chunk_size=65536):
+                yield b"XYZ"
+                raise ext_requests.ConnectionError("mid-chunk reset")
+
+            def close(self):
+                pass
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            rng = (headers or {}).get("Range", "")
+            seen_ranges.append((url, rng))
+            if len(seen_ranges) == 1:
+                return _FakeUpstreamResponse(206, chunks=[first_chunk])
+            if len(seen_ranges) == 2:
+                return _PartialErrorResp()
+            return _FakeUpstreamResponse(206, chunks=[b"VWXYZ"])
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=new_info), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            res = self.client.get(
+                f"/api/audio/{vid}",
+                headers={"Range": f"bytes=0-{total_len - 1}"},
+            )
+
+        self.assertEqual(res.status_code, 206)
+        self.assertEqual(res.content, first_chunk + b"XYZVWXYZ")
+        self.assertEqual(
+            seen_ranges[2],
+            ("https://redirector.googlevideo.com/new", f"bytes={chunk_sz + 3}-{total_len - 1}"),
+        )
+
+    def test_audio_info_retry_and_innertube_malformed_context_guards(self):
+        import backend.routers.music as music_mod
+
+        vid = "vLTajJOv-s4"
+        _STREAM_CACHE[vid] = {
+            "url": "https://redirector.googlevideo.com/stale",
+            "mime": "audio/mp4",
+            "clen": 1234,
+            "ua": "TEST-UA",
+            "duration": 180,
+        }
+        fresh_info = {
+            "url": "https://redirector.googlevideo.com/fresh",
+            "mime": "audio/mp4",
+            "clen": 1234,
+            "ua": "TEST-UA",
+            "duration": 180,
+            "title": "Song",
+            "uploader": "Artist",
+        }
+        calls = []
+
+        def fake_lookup(video_id, title="", artist="", expected_duration=0):
+            calls.append(video_id)
+            _STREAM_CACHE[video_id] = dict(fresh_info)
+            return dict(fresh_info)
+
+        with patch.object(main_mod, "get_audio_stream_url", side_effect=fake_lookup):
+            r = self.client.get(f"/api/audio-info/{vid}?retry=1")
+
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("retry=1", r.json()["url"])
+        self.assertEqual(calls, [vid])
+
+        fake_post_resp = MagicMock()
+        fake_post_resp.status_code = 200
+        fake_post_resp.content = b'{"ok":true}'
+        with patch.object(music_mod.ext_requests, "post", return_value=fake_post_resp) as mock_post:
+            r_bad_ctx = self.client.post(
+                "/api/innertube",
+                json={"endpoint": "player", "service": "music", "body": {"context": ["bad"]}},
+            )
+            self.assertEqual(r_bad_ctx.status_code, 200)
+
+            r_vision = self.client.post(
+                "/api/innertube",
+                json={
+                    "endpoint": "player",
+                    "service": "music",
+                    "body": {
+                        "context": {"client": {"clientName": "VISIONOS", "clientVersion": "1.02\r\nEvil: 1"}},
+                        "visitorData": "CgtBodyVisitor01",
+                    },
+                },
+            )
+            self.assertEqual(r_vision.status_code, 200)
+            sent_hdrs = mock_post.call_args_list[-1].kwargs["headers"]
+            self.assertEqual(sent_hdrs["Origin"], "https://www.youtube.com")
+            self.assertEqual(sent_hdrs["X-Youtube-Client-Version"], "1.02")
+            self.assertEqual(sent_hdrs["X-Goog-Visitor-Id"], "CgtBodyVisitor01")
+
 
 if __name__ == "__main__":
     unittest.main()

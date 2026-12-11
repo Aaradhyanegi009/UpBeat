@@ -1,8 +1,10 @@
 """Audio stream resolution (Innertube, yt-dlp, JioSaavn, SoundCloud) and batch warming."""
 
 import concurrent.futures
+import copy
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -26,28 +28,59 @@ from .innertube_client import (
 from .track_filters import _duration_to_seconds
 
 _YDL_LOCAL = threading.local()
+_RESOLVE_LOCKS_GUARD = threading.Lock()
+_RESOLVE_LOCKS: Dict[str, threading.Lock] = {}
 _SC_CLIENT_ID = "xk6BGxLCsQJ5Ss0bH6sRdsZhts3gTNaU"
 _PREFETCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=3, thread_name_prefix="upbeat-prefetch"
 )
 
 
+def _find_node_binary() -> Optional[str]:
+    node = shutil.which("node")
+    if node:
+        return node
+    for cand in ("/opt/homebrew/bin/node", "/usr/local/bin/node"):
+        if os.path.exists(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _is_direct_mp4_or_m4a_format(fmt: Dict[str, Any]) -> bool:
+    proto = str(fmt.get("protocol") or "https").lower()
+    if proto not in ("https", "http", ""):
+        return False
+    url = str(fmt.get("url") or "")
+    if not url or ".m3u8" in url or "manifest.googlevideo.com" in url:
+        return False
+    ext = str(fmt.get("ext") or "").lower()
+    mime = str(fmt.get("mimeType") or "").lower()
+    return ext in ("m4a", "mp4") or "audio/mp4" in mime or "video/mp4" in mime
+
+
 def _get_ydl() -> yt_dlp.YoutubeDL:
-    """Returns a thread-local yt_dlp.YoutubeDL configured for high-quality m4a audio."""
+    """Returns a thread-local yt_dlp.YoutubeDL configured for direct Safari-playable m4a/mp4 audio."""
     ydl = getattr(_YDL_LOCAL, "ydl", None)
     if ydl is None:
-        ydl = yt_dlp.YoutubeDL(
-            {
-                "format": "bestaudio[ext=m4a][format_id!=139][format_id!=599]/bestaudio[ext=m4a]/bestaudio/best",
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "skip_download": True,
-                "cachedir": False,
-                "socket_timeout": 15,
-                "retries": 3,
-            }
-        )
+        opts: Dict[str, Any] = {
+            "format": (
+                "bestaudio[ext=m4a][protocol^=http][format_id!=139][format_id!=599]"
+                "/bestaudio[ext=m4a][protocol^=http]"
+                "/best[ext=mp4][protocol^=http]"
+            ),
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "cachedir": False,
+            "socket_timeout": 6,
+            "retries": 1,
+            "extractor_retries": 0,
+        }
+        node_bin = _find_node_binary()
+        if node_bin:
+            opts["js_runtimes"] = {"node": {"path": node_bin}}
+        ydl = yt_dlp.YoutubeDL(opts)
         _YDL_LOCAL.ydl = ydl
     return ydl
 
@@ -153,16 +186,24 @@ def _resolve_cloud_fallback_audio(
     # Tier 1: Unblocked YouTube alternative resolution
     try:
         catalog_candidates = search_youtube_music_catalog(f"{search_title} {search_artist}".strip())
+        probed_alts = 0
         for c in catalog_candidates[:5]:
             alt_vid = c.get("video_id")
-            if alt_vid and alt_vid != video_id:
-                alt_stream = _fast_innertube_audio(alt_vid)
-                if alt_stream and alt_stream.get("url"):
-                    alt_dur = int(alt_stream.get("duration") or 0)
-                    if expected_duration > 45 and abs(alt_dur - expected_duration) > max(55, expected_duration * 0.35):
-                        continue
-                    alt_stream["video_id"] = alt_vid
-                    return alt_stream
+            if not alt_vid or alt_vid == video_id:
+                continue
+            cand_dur = _duration_to_seconds(str(c.get("duration_text") or c.get("duration") or ""))
+            if expected_duration > 45 and cand_dur > 0 and abs(cand_dur - expected_duration) > max(55, expected_duration * 0.35):
+                continue
+            if probed_alts >= 2:
+                break
+            probed_alts += 1
+            alt_stream = _fast_innertube_audio(alt_vid)
+            if alt_stream and alt_stream.get("url"):
+                alt_dur = int(alt_stream.get("duration") or 0)
+                if expected_duration > 45 and alt_dur > 0 and abs(alt_dur - expected_duration) > max(55, expected_duration * 0.35):
+                    continue
+                alt_stream["video_id"] = alt_vid
+                return alt_stream
     except Exception:
         pass
 
@@ -331,83 +372,96 @@ def get_audio_stream_url(
     if cached:
         return cached
 
-    # 1. Local Mac backend: use yt-dlp first (extracts deciphered itag 140 .m4a audio/mp4 that streams
-    # 100% of the track without YouTube range-throttling or 2s/10s mid-stream cutoffs)
-    if not os.environ.get("VERCEL"):
+    with _RESOLVE_LOCKS_GUARD:
+        if len(_RESOLVE_LOCKS) > 512:
+            idle_keys = [k for k, lk in _RESOLVE_LOCKS.items() if k != video_id and not lk.locked()]
+            for k in idle_keys[:256]:
+                _RESOLVE_LOCKS.pop(k, None)
+        vid_lock = _RESOLVE_LOCKS.setdefault(video_id, threading.Lock())
+
+    with vid_lock:
+        now = time.time()
+        cached = _stream_cache_get(video_id, expected_duration=expected_duration)
+        if cached:
+            return cached
+
+        # 1. Local Mac backend: use yt-dlp first (extracts deciphered itag 140 .m4a audio/mp4)
+        if not os.environ.get("VERCEL"):
+            try:
+                ydl = _get_ydl()
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                chosen_fmt = info if (info.get("url") and _is_direct_mp4_or_m4a_format(info)) else None
+                if not chosen_fmt and info.get("formats"):
+                    direct_audio = [
+                        f for f in info["formats"]
+                        if _is_direct_mp4_or_m4a_format(f)
+                        and (f.get("acodec") != "none" or "audio" in (f.get("mimeType") or ""))
+                    ]
+                    if direct_audio:
+                        non_he = [
+                            f for f in direct_audio
+                            if str(f.get("format_id") or "") not in ("139", "599")
+                        ]
+                        chosen_fmt = (non_he or direct_audio)[-1]
+
+                stream_url = chosen_fmt.get("url") if chosen_fmt else None
+                if stream_url:
+                    ext = chosen_fmt.get("ext") or info.get("ext", "m4a")
+                    mime = "audio/mp4" if ext in ("m4a", "mp4") else f"audio/{ext}"
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(stream_url).query)
+                    clen = (
+                        int(qs["clen"][0])
+                        if ("clen" in qs and str(qs["clen"][0]).isdigit())
+                        else int(chosen_fmt.get("filesize") or 0)
+                    )
+                    ua = (chosen_fmt.get("http_headers") or info.get("http_headers") or {}).get(
+                        "User-Agent",
+                        (
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+                        ),
+                    )
+                    entry = {
+                        "url": stream_url,
+                        "mime": mime,
+                        "clen": clen,
+                        "ua": ua,
+                        "title": info.get("title", ""),
+                        "uploader": info.get("uploader", ""),
+                        "duration": info.get("duration", 0),
+                        "ts": now,
+                    }
+                    _stream_cache_set(video_id, entry)
+                    return copy.deepcopy(entry)
+            except Exception as e:
+                print(f"yt-dlp stream extraction error for {video_id}: {e}")
+
+        # 2. Fast Innertube audio resolution (VISIONOS + visitorData primary, ANDROID/IOS fallbacks)
         try:
-            ydl = _get_ydl()
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-            stream_url = info.get("url")
-
-            if not stream_url and info.get("formats"):
-                audio_formats = [
-                    f for f in info["formats"]
-                    if f.get("url") and (f.get("acodec") != "none" or "audio" in (f.get("mimeType") or ""))
-                ]
-                if audio_formats:
-                    m4a_fmts = [f for f in audio_formats if f.get("ext") == "m4a"]
-                    best_fmt = (m4a_fmts or audio_formats)[-1]
-                    stream_url = best_fmt.get("url")
-
-            if stream_url:
-                ext = info.get("ext", "m4a")
-                mime = "audio/mp4" if ext == "m4a" else f"audio/{ext}"
-                qs = urllib.parse.parse_qs(urllib.parse.urlparse(stream_url).query)
-                clen = int(qs["clen"][0]) if ("clen" in qs and str(qs["clen"][0]).isdigit()) else int(info.get("filesize") or 0)
-                ua = (info.get("http_headers") or {}).get(
-                    "User-Agent",
-                    (
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-                    ),
-                )
-                entry = {
-                    "url": stream_url,
-                    "mime": mime,
-                    "clen": clen,
-                    "ua": ua,
-                    "title": info.get("title", ""),
-                    "uploader": info.get("uploader", ""),
-                    "duration": info.get("duration", 0),
-                    "ts": now,
-                }
-                _stream_cache_set(video_id, entry)
-                return entry
-        except Exception as e:
-            print(f"yt-dlp stream extraction error for {video_id}: {e}")
-
-    # 2. Fast Innertube audio resolution (primary on Vercel, fallback on local Mac)
-    try:
-        fast_info = _fast_innertube_audio(video_id)
-        if fast_info and fast_info.get("url"):
-            if os.environ.get("VERCEL"):
-                probe = _SESSION.get(
-                    fast_info["url"],
-                    headers={"User-Agent": fast_info.get("ua", "Mozilla/5.0"), "Range": "bytes=0-1"},
-                    stream=True,
-                    timeout=3.0,
-                )
-                probe.close()
-                if probe.status_code in (200, 206):
-                    _stream_cache_set(video_id, fast_info)
-                    return fast_info
-            else:
+            fast_info = _fast_innertube_audio(video_id)
+            if fast_info and fast_info.get("url"):
                 _stream_cache_set(video_id, fast_info)
+                resolved_alt = fast_info.get("video_id")
+                if resolved_alt and resolved_alt != video_id:
+                    _stream_cache_set(resolved_alt, fast_info)
                 return fast_info
-    except Exception as e:
-        print(f"Innertube audio error for {video_id}: {e}")
+        except Exception as e:
+            print(f"Innertube audio error for {video_id}: {e}")
 
-    try:
-        cloud_info = _resolve_cloud_fallback_audio(
-            video_id, title=title, artist=artist, expected_duration=expected_duration
-        )
-        if cloud_info and cloud_info.get("url"):
-            _stream_cache_set(video_id, cloud_info)
-            return cloud_info
-    except Exception as e:
-        print(f"Cloud fallback audio error for {video_id}: {e}")
+        try:
+            cloud_info = _resolve_cloud_fallback_audio(
+                video_id, title=title, artist=artist, expected_duration=expected_duration
+            )
+            if cloud_info and cloud_info.get("url"):
+                _stream_cache_set(video_id, cloud_info)
+                resolved_alt = cloud_info.get("video_id")
+                if resolved_alt and resolved_alt != video_id:
+                    _stream_cache_set(resolved_alt, cloud_info)
+                return cloud_info
+        except Exception as e:
+            print(f"Cloud fallback audio error for {video_id}: {e}")
 
-    return None
+        return None
 
 
 def prefetch_streams_async(video_ids: List[str]) -> None:

@@ -195,13 +195,13 @@ export default function PlayerBar({
   }
 
   // Computes authoritative effective end duration for crossfade & stall checks:
-  // rejects SBR 2x / VBR bloat (>= 1.55x) and respects slightly shorter real streams (up to 45s shorter).
+  // rejects SBR 2x (1.85x-2.25x) / extreme VBR bloat (>= 2.6x) while allowing legitimate longer cuts.
   const computeEffectiveEndDuration = (targetDur, rawDur) => {
     const tDur = Number(targetDur) > 0 ? Number(targetDur) : 0
     const rDur = typeof rawDur === 'number' && isFinite(rawDur) && rawDur > 0 ? rawDur : 0
     if (tDur <= 0) return rDur
     if (rDur <= 0) return tDur
-    if (rDur >= tDur * 1.55) return tDur
+    if ((rDur >= tDur * 1.85 && rDur <= tDur * 2.25) || rDur >= tDur * 2.6) return tDur
     if (rDur < tDur && tDur - rDur <= 45 && rDur > 15) return rDur
     return rDur > tDur ? rDur : tDur
   }
@@ -235,6 +235,8 @@ export default function PlayerBar({
   const endedTriggeredTrackKeyRef = useRef('')
   const hasPrewarmedNextRef = useRef(false)
   const loadWatchdogRef = useRef(null)
+  const loadWatchdogGraceRef = useRef(null)
+  const errorRetryCountRef = useRef({})
   const nearEndStallTimerRef = useRef(null)
   const resolvedVidRef = useRef(resolvedVid)
   resolvedVidRef.current = resolvedVid
@@ -247,6 +249,10 @@ export default function PlayerBar({
     if (loadWatchdogRef.current) {
       clearTimeout(loadWatchdogRef.current)
       loadWatchdogRef.current = null
+    }
+    if (loadWatchdogGraceRef.current) {
+      clearTimeout(loadWatchdogGraceRef.current)
+      loadWatchdogGraceRef.current = null
     }
   }
 
@@ -578,6 +584,8 @@ export default function PlayerBar({
     }
     if (repeatModeRef.current === 'one') {
       clearEndTriggered()
+      errorRetryCountRef.current = {}
+      prematureRetryVidRef.current = ''
       lastCurPosRef.current = 0
       lastCurChangeTimeRef.current = Date.now()
       currentTimeRef.current = 0
@@ -1008,6 +1016,7 @@ export default function PlayerBar({
   useEffect(() => {
     clearEndTriggered()
     clearNearEndStallCheck()
+    errorRetryCountRef.current = {}
     prematureRetryVidRef.current = ''
     standbyPreloadAttemptedVidRef.current = ''
     currentTimeRef.current = 0
@@ -1057,25 +1066,22 @@ export default function PlayerBar({
       const isMismatchedShortDur = isHourTitle && initialDur > 0 && initialDur < 1200
 
       // If track already has a valid video_id and is not a 1-hour/short duration mismatch, NEVER re-search!
+      // Coalesce duration lookup through getAudioSource so Effect #1 and Effect #2 never double-fire /api/audio-info.
       if (track.video_id && !isMismatchedShortDur) {
         if (initialDur <= 0 && hasBackend()) {
           try {
-            const expParam = initialDur > 0 ? `&expected_duration=${initialDur}` : ''
-            const r = await fetch(`${getApiBase()}/audio-info/${track.video_id}?title=${encodeURIComponent(track.title || '')}&artist=${encodeURIComponent(track.artist || '')}${expParam}`)
-            if (r.ok) {
-              const info = await r.json()
-              const durSec = Number(info?.duration || 0)
-              if (!cancelled && durSec > 0) {
-                authoritativeDurationRef.current = durSec
-                setDuration(durSec)
-                notifyNativePlayback(Boolean(isPlayingRef.current), 0, durSec, track, immediateThumb)
-                if (onTrackResolved) {
-                  onTrackResolved(track, {
-                    video_id: track.video_id,
-                    duration: durSec,
-                    duration_text: formatTime(durSec)
-                  })
-                }
+            const info = await getAudioSource(track.video_id, track)
+            const durSec = Number(info?.duration || 0)
+            if (!cancelled && durSec > 0) {
+              authoritativeDurationRef.current = durSec
+              setDuration(durSec)
+              notifyNativePlayback(Boolean(isPlayingRef.current), 0, durSec, track, immediateThumb)
+              if (onTrackResolved) {
+                onTrackResolved(track, {
+                  video_id: info?.video_id || track.video_id,
+                  duration: durSec,
+                  duration_text: formatTime(durSec)
+                })
               }
             }
           } catch {}
@@ -1178,9 +1184,14 @@ export default function PlayerBar({
           const streamInfo = await getAudioSource(resolvedVid, track)
           if (cancelled) return
           streamSrc = typeof streamInfo === 'string' ? streamInfo : streamInfo?.url
+          const streamDur = Number(streamInfo?.duration || 0)
+          if (streamDur > 0 && authoritativeDurationRef.current <= 0) {
+            authoritativeDurationRef.current = Math.round(streamDur)
+            setDuration(Math.round(streamDur))
+          }
           if (streamInfo?.video_id && streamInfo.video_id !== resolvedVid) {
-            targetAudio.dataset.vid = streamInfo.video_id
             setResolvedVid(streamInfo.video_id)
+            return
           }
         } catch {} finally {
           if (!cancelled) setIsLoadingStream(false)
@@ -1197,35 +1208,81 @@ export default function PlayerBar({
 
       clearLoadWatchdog()
       if (isPlayingRef.current) {
-        loadWatchdogRef.current = setTimeout(async () => {
+        const triggerWatchdogRecovery = async () => {
+          if (cancelled || !isPlayingRef.current || !targetAudio || targetAudio.dataset.vid !== resolvedVid) return
+          if ((targetAudio.currentTime || 0) >= 0.1) return
+          if (!targetAudio.paused && targetAudio.readyState >= 2) return
+
+          console.warn('[UpBeat] Playback watchdog triggered for', resolvedVid)
+          try {
+            await targetAudio.play()
+            if ((targetAudio.currentTime || 0) >= 0.05 || targetAudio.readyState >= 2) return
+          } catch (err) {
+            if (err?.name === 'NotAllowedError') {
+              setIsPlaying(false)
+              isPlayingRef.current = false
+              return
+            }
+            if (err?.name === 'AbortError') return
+          }
+
+          invalidateCachedAudioSource(resolvedVid)
+          if (targetAudio.src && targetAudio.src.includes('/api/audio/')) {
+            try {
+              const refreshed = await getAudioSource(resolvedVid, track, { bypassCache: true })
+              if (refreshed?.url && !cancelled && targetAudio.dataset.vid === resolvedVid) {
+                targetAudio.src = refreshed.url
+                targetAudio.load()
+                await targetAudio.play()
+                return
+              }
+            } catch (err) {
+              if (err?.name === 'NotAllowedError') {
+                setIsPlaying(false)
+                isPlayingRef.current = false
+                return
+              }
+            }
+            try {
+              const direct = await resolveStandaloneAudio(resolvedVid, track, { bypassCache: true })
+              if (direct?.url && !cancelled && targetAudio.dataset.vid === resolvedVid) {
+                targetAudio.src = direct.url
+                targetAudio.load()
+                await targetAudio.play()
+                return
+              }
+            } catch {}
+          } else {
+            try {
+              const direct = await resolveStandaloneAudio(resolvedVid, track, { bypassCache: true })
+              if (direct?.url && !cancelled && targetAudio.dataset.vid === resolvedVid) {
+                targetAudio.src = direct.url
+                targetAudio.load()
+                await targetAudio.play()
+                return
+              }
+            } catch {}
+          }
+          if (tryNextFallback()) return
+          if (!useIframeFallback) {
+            setUseIframeFallback(true)
+            return
+          }
+          onNextRef.current()
+        }
+
+        loadWatchdogRef.current = setTimeout(() => {
           if (cancelled) return
           if (isPlayingRef.current && targetAudio && targetAudio.dataset.vid === resolvedVid) {
             if ((targetAudio.currentTime || 0) < 0.1 && (targetAudio.paused || targetAudio.readyState < 2)) {
-              console.warn('[UpBeat] Playback watchdog triggered for', resolvedVid)
-              try {
-                await targetAudio.play()
-                return
-              } catch {}
-              if (targetAudio.src && targetAudio.src.includes('/api/audio/')) {
-                try {
-                  const direct = await resolveStandaloneAudio(resolvedVid, track)
-                  if (direct?.url && !cancelled) {
-                    targetAudio.src = direct.url
-                    targetAudio.load()
-                    await targetAudio.play()
-                    return
-                  }
-                } catch {}
-              }
-              if (tryNextFallback()) return
-              if (!useIframeFallback) {
-                setUseIframeFallback(true)
+              if (targetAudio.networkState === 2 && !targetAudio.error) {
+                loadWatchdogGraceRef.current = setTimeout(triggerWatchdogRecovery, 4500)
                 return
               }
-              onNextRef.current()
+              triggerWatchdogRecovery()
             }
           }
-        }, 5500)
+        }, 9000)
       }
 
       const targetVol = isMutedRef.current ? 0 : volumeRef.current / 100
@@ -1513,6 +1570,11 @@ export default function PlayerBar({
       const tag = document.createElement('script')
       tag.id = 'yt-iframe-api-script'
       tag.src = 'https://www.youtube.com/iframe_api'
+      tag.onerror = () => {
+        if (useIframeFallbackRef.current) {
+          onNextRef.current()
+        }
+      }
       document.body.appendChild(tag)
     }
   }, [useIframeFallback, showVideo])
@@ -1522,15 +1584,41 @@ export default function PlayerBar({
     if (!resolvedVid || playbackMode !== 'app' || !useIframeFallback) return
 
     let cancelled = false
+    let pollTimer = null
+    let startupTimeout = null
+
+    const clearStartupTimeout = () => {
+      if (startupTimeout) {
+        clearTimeout(startupTimeout)
+        startupTimeout = null
+      }
+    }
+
+    const scheduleIframeWatchdog = (vid) => {
+      clearStartupTimeout()
+      if (!isPlayingRef.current) return
+      startupTimeout = setTimeout(() => {
+        if (!cancelled && useIframeFallbackRef.current && currentVidRef.current === vid && !isEndTriggered(vid)) {
+          try {
+            const st = playerRef.current?.getPlayerState?.()
+            if (st === 1 || st === 3) return
+          } catch {}
+          markEndTriggered(vid)
+          onNextRef.current()
+        }
+      }, 10000)
+    }
 
     const initOrLoad = () => {
       if (cancelled) return
       if (!window.YT || !window.YT.Player) {
-        setTimeout(initOrLoad, 200)
+        pollTimer = setTimeout(initOrLoad, 200)
         return
       }
 
       if (!playerRef.current) {
+        currentVidRef.current = resolvedVid
+        scheduleIframeWatchdog(resolvedVid)
         playerRef.current = new window.YT.Player('argon-yt-player-mount', {
           height: '100%',
           width: '100%',
@@ -1548,6 +1636,7 @@ export default function PlayerBar({
               currentVidRef.current = targetVid
               e.target.setVolume(isMutedRef.current ? 0 : volumeRef.current)
               if (targetVid && targetVid !== resolvedVid && typeof e.target.loadVideoById === 'function') {
+                scheduleIframeWatchdog(targetVid)
                 if (isPlayingRef.current) e.target.loadVideoById(targetVid)
                 else e.target.cueVideoById(targetVid)
                 return
@@ -1558,6 +1647,7 @@ export default function PlayerBar({
             },
             onStateChange: (e) => {
               if (e.data === 0) {
+                clearStartupTimeout()
                 const activeVid = resolvedVidRef.current
                 if (useIframeFallbackRef.current && activeVid && currentVidRef.current === activeVid && !isEndTriggered(activeVid)) {
                   markEndTriggered(activeVid)
@@ -1566,6 +1656,7 @@ export default function PlayerBar({
                 }
               } else if (e.data === 1) {
                 if (!useIframeFallbackRef.current) return
+                clearStartupTimeout()
                 clearEndTriggered()
                 isPlayingRef.current = true
                 setIsPlaying(true)
@@ -1573,11 +1664,13 @@ export default function PlayerBar({
                 if (dur) setDuration(dur)
               } else if (e.data === 2) {
                 if (!useIframeFallbackRef.current) return
+                clearStartupTimeout()
                 isPlayingRef.current = false
                 setIsPlaying(false)
               }
             },
             onError: () => {
+              clearStartupTimeout()
               const activeVid = resolvedVidRef.current
               if (useIframeFallbackRef.current && activeVid && currentVidRef.current === activeVid) {
                 onNextRef.current()
@@ -1589,6 +1682,7 @@ export default function PlayerBar({
         if (currentVidRef.current !== resolvedVid) {
           currentVidRef.current = resolvedVid
           clearEndTriggered()
+          scheduleIframeWatchdog(resolvedVid)
           if (isPlayingRef.current) {
             playerRef.current.loadVideoById(resolvedVid)
           } else {
@@ -1601,6 +1695,8 @@ export default function PlayerBar({
     initOrLoad()
     return () => {
       cancelled = true
+      if (pollTimer) clearTimeout(pollTimer)
+      clearStartupTimeout()
     }
   }, [resolvedVid, playbackMode, useIframeFallback])
 
@@ -1687,11 +1783,21 @@ export default function PlayerBar({
           cur > 5 &&
           Math.abs(cur - rawDur / 2) <= 3.0 &&
           timeSinceAdvance >= 1800
-        const midTrackStall = cur > 1 && timeSinceAdvance >= 5000
+        const midTrackStall = cur > 1 && timeSinceAdvance >= 6000
 
         if (midTrackStall && isPlayingRef.current && !showVideoRef.current) {
-          audio.play().catch(() => {})
-          if (timeSinceAdvance >= 10000 && !isEndTriggered(activeVid)) {
+          if (audio.paused) {
+            audio.play().catch(() => {})
+          }
+          if (
+            cur > 3 &&
+            (effectiveEndDur <= 0 || cur < effectiveEndDur - 12) &&
+            prematureRetryVidRef.current !== activeVid
+          ) {
+            recoverStreamAtCurrentTime(audio, activeDeckRef.current, activeVid)
+          }
+          const skipThreshold = audio.networkState === 2 ? 14000 : 12000
+          if (timeSinceAdvance >= skipThreshold && !isEndTriggered(activeVid)) {
             console.warn('[UpBeat] Mid-track stall recovery: advancing track')
             markEndTriggered(activeVid)
             if (handleTrackEndedRef.current?.()) return
@@ -1858,10 +1964,26 @@ export default function PlayerBar({
 
     try {
       let nextUrl = ''
-      if (hasBackend() && (audioEl.src || '').includes('/api/audio/')) {
-        nextUrl = `${getApiBase()}/audio/${vid}?retry=${Date.now()}`
+      const curSrc = audioEl.src || ''
+      if (hasBackend() && curSrc.includes('/api/audio/')) {
+        const refreshed = await getAudioSource(vid, trackRef.current, { bypassCache: true })
+        nextUrl = refreshed?.url || ''
+        if (!nextUrl) {
+          try {
+            const origin = typeof window !== 'undefined' && window.location?.origin
+              ? window.location.origin
+              : 'http://localhost'
+            const u = new URL(curSrc, origin)
+            u.searchParams.set('retry', String(Date.now()))
+            nextUrl = curSrc.startsWith('/') ? `${u.pathname}${u.search}` : u.toString()
+          } catch {
+            const stripped = curSrc.replace(/([?&])retry=[^&]*&?/g, '$1').replace(/[?&]$/, '')
+            const sep = stripped.includes('?') ? '&' : '?'
+            nextUrl = `${stripped}${sep}retry=${Date.now()}`
+          }
+        }
       } else {
-        const direct = await resolveStandaloneAudio(vid, trackRef.current)
+        const direct = await resolveStandaloneAudio(vid, trackRef.current, { bypassCache: true })
         nextUrl = direct?.url || ''
       }
       if (!nextUrl || activeDeckRef.current !== deck || audioEl.dataset.vid !== resolvedVidRef.current) {
@@ -1885,11 +2007,10 @@ export default function PlayerBar({
     const rawDur = audioEl.duration
     const effectiveEndDur = computeEffectiveEndDuration(targetDur, rawDur)
 
-    // Early stall recovery (e.g. upstream stream truncated at ~10s boundary)
+    // Mid-stream stall recovery (e.g. upstream stream drop or transient 403 at any position)
     if (
-      effectiveEndDur > 60 &&
       cur > 3 &&
-      cur < 45 &&
+      (effectiveEndDur <= 0 || cur < effectiveEndDur - 12) &&
       prematureRetryVidRef.current !== vid &&
       !nearEndStallTimerRef.current
     ) {
@@ -2118,25 +2239,63 @@ export default function PlayerBar({
             }
           }}
           onError={async (e) => {
-            if (e.currentTarget.dataset.vid !== resolvedVid) return
+            const audioEl = e.currentTarget
+            if (!audioEl) return
+            const failedStandby = audioEl.dataset.standbyVid
+            if (!audioEl.dataset.vid && failedStandby && standbyPreloadAttemptedVidRef.current === failedStandby) {
+              standbyPreloadAttemptedVidRef.current = ''
+              return
+            }
+            const erroredVid = audioEl.dataset.vid
+            if (!erroredVid || erroredVid !== resolvedVidRef.current) return
+            if (activeDeckRef.current !== deck && incomingDeckRef.current !== deck) return
+
             setIsLoadingStream(false)
             clearLoadWatchdog()
-            const failedSrc = e.currentTarget.src || ''
+            const failedSrc = audioEl.src || ''
+            const retries = Number(errorRetryCountRef.current[erroredVid] || 0)
 
-            // Immediate recovery: try direct Innertube standalone stream for this song
-            try {
-              const direct = await resolveStandaloneAudio(resolvedVid, track)
-              if (direct?.url && direct.url !== failedSrc && e.currentTarget.dataset.vid === resolvedVid) {
-                e.currentTarget.src = direct.url
-                e.currentTarget.play().catch(() => {})
-                return
-              }
-            } catch {}
+            // Capture position BEFORE cache invalidation & async awaits (never copy outgoing time onto incoming deck)
+            const isActiveNonIncoming = activeDeckRef.current === deck && incomingDeckRef.current !== deck
+            const resumeAt = audioEl.currentTime || (isActiveNonIncoming ? currentTimeRef.current : 0) || 0
+            if (resumeAt > 1) pendingSeekSecRef.current = resumeAt
+            invalidateCachedAudioSource(erroredVid)
 
+            if (retries < 1) {
+              errorRetryCountRef.current[erroredVid] = retries + 1
+              try {
+                let candidateEntry = null
+                if (hasBackend() && failedSrc.includes('/api/audio/')) {
+                  candidateEntry = await getAudioSource(erroredVid, trackRef.current, { bypassCache: true })
+                }
+                if (!candidateEntry?.url || candidateEntry.url === failedSrc) {
+                  candidateEntry = await resolveStandaloneAudio(erroredVid, trackRef.current, { bypassCache: true })
+                }
+                if (
+                  candidateEntry?.url &&
+                  candidateEntry.url !== failedSrc &&
+                  audioEl.dataset.vid === resolvedVidRef.current
+                ) {
+                  audioEl.src = candidateEntry.url
+                  audioEl.load()
+                  if (isPlayingRef.current && !showVideoRef.current) {
+                    audioEl.play().catch((playErr) => {
+                      if (playErr?.name === 'NotAllowedError') {
+                        setIsPlaying(false)
+                        isPlayingRef.current = false
+                      }
+                    })
+                  }
+                  return
+                }
+              } catch {}
+            }
+
+            if (audioEl.dataset.vid !== resolvedVidRef.current) return
             if (fallbackQueueRef.current.length > 0) {
               const nextAlt = fallbackQueueRef.current.shift()
               setResolvedVid(nextAlt)
-            } else if (!useIframeFallback) {
+            } else if (!useIframeFallbackRef.current) {
               setUseIframeFallback(true)
             } else {
               onNextRef.current()

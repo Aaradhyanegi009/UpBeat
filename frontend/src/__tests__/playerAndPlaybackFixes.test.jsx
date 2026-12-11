@@ -860,4 +860,194 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
     expect(deck2.dataset.vid).toBe('nextSong002')
     expect(deck2.volume).toBeCloseTo(0.8, 2)
   })
+
+  it('PlayerBar onError invalidates cache and retries backend audio URL instead of skipping on first error', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    let infoCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/errRetry001')) {
+        infoCalls++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/errRetry001', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const onNext = vi.fn()
+    const track = { video_id: 'errRetry001', title: 'Retry Song', artist: 'Artist R', duration_text: '3:20' }
+    const { container } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={track}
+        upNextTrack={null}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeDeck = Array.from(container.querySelectorAll('audio')).find(
+      (a) => a.dataset.vid === 'errRetry001'
+    )
+    expect(activeDeck).toBeTruthy()
+    expect(activeDeck.src).toContain('/api/audio/errRetry001')
+    expect(activeDeck.src).not.toContain('retry=1')
+
+    await act(async () => {
+      fireEvent.error(activeDeck)
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    expect(infoCalls).toBeGreaterThanOrEqual(2)
+    expect(activeDeck.src).toContain('retry=1')
+    expect(onNext).not.toHaveBeenCalled()
+  })
+
+  it('PlayerBar permits 1.65x legitimate duration without premature crossfade and recovers midTrackStall at cur >= 45', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    let infoCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/stallRec001')) {
+        infoCalls++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/stallRec001', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const onNext = vi.fn()
+    const t1 = { video_id: 'stallRec001', title: 'Long Mix', artist: 'Artist M', duration_text: '3:20' }
+    const t2 = { video_id: 'nextStall02', title: 'Up Next', artist: 'Artist N', duration_text: '3:00' }
+
+    const { container } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={t1}
+        upNextTrack={t2}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={5}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeDeck = Array.from(container.querySelectorAll('audio')).find(
+      (a) => a.dataset.vid === 'stallRec001'
+    )
+    expect(activeDeck).toBeTruthy()
+
+    // 330s is 1.65x of 200s (valid longer cut, outside 1.85x-2.25x SBR band)
+    let curVal = 195
+    Object.defineProperty(activeDeck, 'duration', { value: 330, configurable: true })
+    Object.defineProperty(activeDeck, 'paused', { value: false, configurable: true })
+    Object.defineProperty(activeDeck, 'ended', { value: false, configurable: true })
+    Object.defineProperty(activeDeck, 'currentTime', {
+      get: () => curVal,
+      set: (v) => { curVal = v },
+      configurable: true
+    })
+
+    // First tick at 195s records advancement without triggering premature 200s crossfade
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    expect(onNext).not.toHaveBeenCalled()
+
+    // Freeze at cur=195s for 6.5s -> triggers midTrackStall recovery (bypassCache -> retry=1) rather than immediate skip
+    const callsBeforeStall = infoCalls
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6500)
+    })
+    expect(infoCalls).toBeGreaterThan(callsBeforeStall)
+    expect(activeDeck.src).toContain('retry=1')
+    expect(onNext).not.toHaveBeenCalled()
+  })
+
+  it('PlayerBar YT.Player fallback advances via onNext if embed stays unready past 10s startup timeout', async () => {
+    vi.useFakeTimers()
+    localStorage.clear()
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      json: async () => ({})
+    })))
+
+    let createdOpts = null
+    window.YT = {
+      Player: class FakeYTPlayer {
+        constructor(_elId, opts) {
+          createdOpts = opts
+        }
+        getPlayerState() {
+          return -1
+        }
+        destroy() {}
+      }
+    }
+
+    const onNext = vi.fn()
+    const track = { video_id: 'ytTimeout01', title: 'Fallback Song', artist: 'Artist Y', duration_text: '3:10' }
+
+    const { container } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={track}
+        upNextTrack={null}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    // Let audioResolver exhaust cleanly and enter YT.Player fallback
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    const activeDeck = Array.from(container.querySelectorAll('audio')).find(
+      (a) => a.dataset.vid === 'ytTimeout01'
+    )
+    if (activeDeck && !createdOpts) {
+      await act(async () => {
+        fireEvent.error(activeDeck)
+        await vi.advanceTimersByTimeAsync(200)
+      })
+    }
+    expect(createdOpts?.videoId).toBe('ytTimeout01')
+
+    // After 10s with YT player stuck unstarted (-1), watchdog skips to next track
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10500)
+    })
+    expect(onNext).toHaveBeenCalledTimes(1)
+  })
 })

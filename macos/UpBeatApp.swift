@@ -33,7 +33,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !ver.isEmpty {
             return ver
         }
-        return "7.7.3"
+        return "8.0.0"
     }()
     let githubRepo = "AaradhyaNegi009/UpBeat"
 
@@ -941,7 +941,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
         var env = ProcessInfo.processInfo.environment
         env["VIRTUAL_ENV"] = "\(workspacePath)/.venv"
-        env["PATH"] = "\(workspacePath)/.venv/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
+        env["PATH"] = "\(workspacePath)/.venv/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
         env["PYTHONPATH"] = workspacePath
         proc.environment = env
 

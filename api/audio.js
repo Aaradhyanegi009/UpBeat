@@ -4,10 +4,26 @@ export const config = {
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/
 const CACHE_TTL_MS = 45 * 60 * 1000 // 45 minutes max fallback TTL
+const VISITOR_TTL_MS = 25 * 60 * 1000 // 25 minutes visitorData cache TTL
 const MAX_STREAM_CACHE = 200
 
 // In-memory cache in Edge worker (0ms hit for subsequent byte ranges and prewarmed songs)
 const streamCache = new Map() // videoId -> { streamUrl, userAgent, mimeType, contentLength, approxDurationMs, expiresAt, ts }
+let visitorCache = { value: '', ts: 0 }
+
+const VISIONOS_PLAYER_CLIENT = {
+  clientName: 'VISIONOS',
+  clientVersion: '1.02',
+  deviceMake: 'Apple',
+  deviceModel: 'RealityDevice17,1',
+  osName: 'visionOS',
+  osVersion: '26.5.23O471',
+  hl: 'en',
+  gl: 'US',
+}
+
+const VISIONOS_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
 
 const ANDROID_PLAYER_CLIENT = {
   clientName: 'ANDROID',
@@ -105,24 +121,237 @@ function setCachedStream(videoId, entry) {
   streamCache.set(videoId, entry)
 }
 
-async function resolveStreamUrl(videoId) {
-  if (!VIDEO_ID_REGEX.test(videoId || '')) return null
+function resetVisitorData() {
+  visitorCache = { value: '', ts: 0 }
+}
 
-  const now = Date.now()
-  const cached = streamCache.get(videoId)
-  if (cached) {
-    const exp = cached.expiresAt || cached.ts + CACHE_TTL_MS
-    if (now < exp) {
-      return cached
-    }
-    streamCache.delete(videoId)
+async function getVisitorData(forceRefresh = false) {
+  if (forceRefresh) {
+    resetVisitorData()
+  } else if (visitorCache.value && Date.now() - visitorCache.ts < VISITOR_TTL_MS) {
+    return visitorCache.value
   }
 
-  // Fast unthrottled clients: try ANDROID (itag 18 full-range) first, then IOS & ANDROID_VR fallbacks
+  try {
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': VISIONOS_UA,
+        Origin: 'https://www.youtube.com',
+        'X-Youtube-Client-Name': '101',
+        'X-Youtube-Client-Version': VISIONOS_PLAYER_CLIENT.clientVersion,
+      },
+      body: JSON.stringify({
+        context: { client: VISIONOS_PLAYER_CLIENT },
+      }),
+      signal: AbortSignal.timeout(5000),
+    })
+    if (resp.ok) {
+      const data = await resp.json()
+      const vd =
+        typeof data?.responseContext?.visitorData === 'string'
+          ? data.responseContext.visitorData.trim()
+          : ''
+      if (vd) {
+        visitorCache = { value: vd, ts: Date.now() }
+        return vd
+      }
+    }
+  } catch {}
+
+  try {
+    const swResp = await fetch('https://www.youtube.com/sw.js_data', {
+      method: 'GET',
+      headers: {
+        'User-Agent': VISIONOS_UA,
+        Origin: 'https://www.youtube.com',
+      },
+      signal: AbortSignal.timeout(5000),
+    })
+    if (swResp.ok) {
+      const text = await swResp.text()
+      const match = text.match(/Cgt[a-zA-Z0-9_-]{10,}/)
+      if (match?.[0]) {
+        visitorCache = { value: match[0], ts: Date.now() }
+        return match[0]
+      }
+    }
+  } catch {}
+
+  return ''
+}
+
+function buildJioSaavnQuery(cleanTitle, cleanArtist) {
+  const stripped = cleanTitle
+    .replace(
+      /(\(|\[)\s*(official\s*(music\s*)?video|official\s*audio|lyric(s)?(\s*video)?|audio|hd|4k|hq|visualizer|full\s*video|full\s*song)\s*(\)|\])/gi,
+      ''
+    )
+    .trim()
+  const searchTitle = stripped || cleanTitle
+  let searchArtist = cleanArtist.replace(/\s*-\s*Topic$|VEVO$/i, '').trim()
+  if (['jusa music', 'unknown artist', 'unknown'].includes(searchArtist.toLowerCase())) {
+    searchArtist = ''
+  }
+  const query = (
+    searchArtist && searchTitle.toLowerCase().includes(searchArtist.toLowerCase())
+      ? searchTitle
+      : `${searchTitle} ${searchArtist}`
+  ).trim()
+  return { query, searchTitle, searchArtist }
+}
+
+async function resolveJioSaavnFallback({ videoId, title = '', artist = '', expectedDuration = 0 }) {
+  let cleanTitle = String(title || '').trim()
+  let cleanArtist = String(artist || '').trim()
+
+  if (!cleanTitle && videoId) {
+    try {
+      const oeResp = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(
+          `https://www.youtube.com/watch?v=${videoId}`
+        )}&format=json`,
+        {
+          headers: { 'User-Agent': VISIONOS_UA },
+          signal: AbortSignal.timeout(4000),
+        }
+      )
+      if (oeResp.ok) {
+        const oeData = await oeResp.json()
+        cleanTitle = String(oeData?.title || '').trim()
+        if (!cleanArtist) {
+          cleanArtist = String(oeData?.author_name || '')
+            .replace(/\s*-\s*Topic$/i, '')
+            .trim()
+        }
+      }
+    } catch {}
+  }
+
+  if (!cleanTitle) return null
+
+  const { query, searchTitle, searchArtist } = buildJioSaavnQuery(cleanTitle, cleanArtist)
+  if (!query) return null
+
+  const qLower = query.toLowerCase()
+  const avoidWords = [
+    'karaoke',
+    'instrumental',
+    'tribute',
+    '8-bit',
+    'lullaby',
+    'ringtone',
+    'nightcore',
+    'slowed',
+    'reverb',
+    'sped up',
+  ]
+  const activeAvoid = avoidWords.filter((w) => !qLower.includes(w))
+  const stopWords = new Set(['official', 'audio', 'video', 'lyrics', 'lyric', 'full'])
+  const titleWords = (searchTitle.toLowerCase().match(/[a-z0-9]+/g) || []).filter(
+    (w) => w.length > 2 && !stopWords.has(w)
+  )
+  const artistWords = (searchArtist.toLowerCase().match(/[a-z0-9]+/g) || []).filter(
+    (w) => w.length > 2
+  )
+  const searchArtistFlat = searchArtist.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const expDur = Number(expectedDuration || 0)
+
+  try {
+    const sr = await fetch(
+      `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+      {
+        headers: { 'User-Agent': VISIONOS_UA },
+        signal: AbortSignal.timeout(4500),
+      }
+    )
+    if (!sr.ok) return null
+    const srJson = await sr.json()
+    const results = srJson?.data?.results || []
+
+    for (const s of results) {
+      const sName = String(s?.name || '').toLowerCase()
+      const sLabel = String(s?.label || '').toLowerCase()
+      const sArtists = (s?.artists?.primary || []).map((a) => a?.name || '').join(' ').toLowerCase()
+      const combined = `${sName} ${sLabel} ${sArtists}`
+      const combinedFlat = combined.replace(/[^a-z0-9]/g, '')
+
+      if (activeAvoid.some((w) => combined.includes(w))) continue
+      if (titleWords.length > 0 && !titleWords.slice(0, 2).every((w) => combined.includes(w))) {
+        continue
+      }
+      if (
+        artistWords.length > 0 &&
+        !artistWords.some((w) => combined.includes(w)) &&
+        !(searchArtistFlat.length > 2 && combinedFlat.includes(searchArtistFlat))
+      ) {
+        continue
+      }
+
+      const sDur = Number(s?.duration || 0)
+      if (sDur < 65 && expDur > 75) continue
+      if (expDur > 45 && Math.abs(sDur - expDur) > Math.max(45, expDur * 0.35)) continue
+
+      const dlUrls = Array.isArray(s?.downloadUrl) ? s.downloadUrl : []
+      const bestDl =
+        dlUrls.find((d) => String(d?.quality || '').includes('320') && d?.url) ||
+        [...dlUrls].reverse().find((d) => d?.url)
+      if (bestDl?.url) {
+        const nowMs = Date.now()
+        const durSec = sDur > 0 ? sDur : expDur
+        return {
+          streamUrl: bestDl.url,
+          userAgent: VISIONOS_UA,
+          mimeType: 'audio/mp4',
+          contentLength: null,
+          approxDurationMs: durSec > 0 ? durSec * 1000 : 0,
+          expiresAt: nowMs + CACHE_TTL_MS,
+          ts: nowMs,
+        }
+      }
+    }
+  } catch {}
+
+  return null
+}
+
+async function resolveStreamUrl(
+  videoId,
+  { bypassCache = false, title = '', artist = '', expectedDuration = 0 } = {}
+) {
+  if (!VIDEO_ID_REGEX.test(videoId || '')) return null
+
+  if (bypassCache) {
+    streamCache.delete(videoId)
+    resetVisitorData()
+  } else {
+    const now = Date.now()
+    const cached = streamCache.get(videoId)
+    if (cached) {
+      const exp = cached.expiresAt || cached.ts + CACHE_TTL_MS
+      if (now < exp) {
+        return cached
+      }
+      streamCache.delete(videoId)
+    }
+  }
+
+  let visitorData = await getVisitorData(false)
+  let metaTitle = String(title || '').trim()
+  let metaArtist = String(artist || '').trim()
+  let metaDuration = Number(expectedDuration || 0) || 0
+
   const clients = [
     {
+      client: VISIONOS_PLAYER_CLIENT,
+      userAgent: VISIONOS_UA,
+      isVisionOs: true,
+    },
+    {
       client: ANDROID_PLAYER_CLIENT,
-      userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip',
+      userAgent:
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip',
     },
     {
       client: IOS_PLAYER_CLIENT,
@@ -130,29 +359,63 @@ async function resolveStreamUrl(videoId) {
     },
     {
       client: ANDROID_VR_CLIENT,
-      userAgent: 'Mozilla/5.0 (Linux; Android 14; Quest 3 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/32.0.0.35.48.568434778 SamsungBrowser/4.0 Chrome/122.0.6261.119 Mobile VR Safari/537.36',
+      userAgent:
+        'Mozilla/5.0 (Linux; Android 14; Quest 3 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/32.0.0.35.48.568434778 SamsungBrowser/4.0 Chrome/122.0.6261.119 Mobile VR Safari/537.36',
     },
   ]
 
-  for (const { client, userAgent } of clients) {
-    try {
-      const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': userAgent,
-        },
-        body: JSON.stringify({
-          context: { client },
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
-        signal: AbortSignal.timeout(8000),
-      })
+  const callPlayer = async (spec, currentVisitor) => {
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': spec.userAgent,
+    }
+    let clientPayload = spec.client
+    if (spec.isVisionOs) {
+      headers.Origin = 'https://www.youtube.com'
+      headers['X-Youtube-Client-Name'] = '101'
+      headers['X-Youtube-Client-Version'] = VISIONOS_PLAYER_CLIENT.clientVersion
+      if (currentVisitor) {
+        headers['X-Goog-Visitor-Id'] = currentVisitor
+        clientPayload = { ...spec.client, visitorData: currentVisitor }
+      }
+    }
 
-      if (!resp.ok) continue
-      const data = await resp.json()
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        context: { client: clientPayload },
+        videoId,
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+      signal: AbortSignal.timeout(8000),
+    })
+
+    if (!resp.ok) return null
+    const data = await resp.json()
+    if (data?.videoDetails?.title && !metaTitle) metaTitle = String(data.videoDetails.title).trim()
+    if (data?.videoDetails?.author && !metaArtist) metaArtist = String(data.videoDetails.author).trim()
+    if (!metaDuration && Number(data?.videoDetails?.lengthSeconds || 0) > 0) {
+      metaDuration = Number(data.videoDetails.lengthSeconds)
+    }
+    return data
+  }
+
+  for (const spec of clients) {
+    try {
+      let data = await callPlayer(spec, visitorData)
+      if (!data) continue
+
+      if (spec.isVisionOs && data?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+        const freshVisitor = await getVisitorData(true)
+        if (freshVisitor || visitorData) {
+          visitorData = freshVisitor
+          data = await callPlayer(spec, visitorData)
+          if (!data) continue
+        }
+      }
+
       if (data?.playabilityStatus?.status !== 'OK') continue
 
       const chosen = pickBestAudioFormat(
@@ -166,10 +429,12 @@ async function resolveStreamUrl(videoId) {
         const rawMime = chosen.mimeType ? chosen.mimeType.split(';')[0] : 'audio/mp4'
         const entry = {
           streamUrl: chosen.url,
-          userAgent,
+          userAgent: spec.userAgent,
           mimeType: rawMime.includes('mp4') ? 'audio/mp4' : rawMime,
           contentLength: chosen.contentLength || null,
-          approxDurationMs: chosen.approxDurationMs || (data?.videoDetails?.lengthSeconds ? Number(data.videoDetails.lengthSeconds) * 1000 : 0),
+          approxDurationMs:
+            chosen.approxDurationMs ||
+            (data?.videoDetails?.lengthSeconds ? Number(data.videoDetails.lengthSeconds) * 1000 : 0),
           expiresAt,
           ts: nowMs,
         }
@@ -179,6 +444,17 @@ async function resolveStreamUrl(videoId) {
         return entry
       }
     } catch {}
+  }
+
+  const fallback = await resolveJioSaavnFallback({
+    videoId,
+    title: metaTitle,
+    artist: metaArtist,
+    expectedDuration: metaDuration,
+  })
+  if (fallback?.streamUrl) {
+    setCachedStream(videoId, fallback)
+    return fallback
   }
 
   return null
@@ -214,16 +490,28 @@ export default async function handler(req) {
     })
   }
 
+  const bypassCache =
+    urlObj.searchParams.get('retry') === '1' ||
+    urlObj.searchParams.get('refresh') === '1'
+  const resolveOpts = {
+    bypassCache,
+    title: urlObj.searchParams.get('title') || '',
+    artist: urlObj.searchParams.get('artist') || '',
+    expectedDuration: Number(
+      urlObj.searchParams.get('expected_duration') || urlObj.searchParams.get('duration') || 0
+    ) || 0,
+  }
+
   // Pre-warming endpoint: resolves and caches the stream URL in the Edge worker
   if (urlObj.searchParams.get('prewarm') === '1') {
-    const entry = await resolveStreamUrl(videoId)
+    const entry = await resolveStreamUrl(videoId, resolveOpts)
     if (entry) {
       return new Response(JSON.stringify({ ok: true, prewarmed: true, videoId }), {
         status: 200,
         headers: {
           ...CORS_HEADERS,
           'Content-Type': 'application/json',
-          'Cache-Control': 'public, max-age=2700',
+          'Cache-Control': bypassCache ? 'no-store' : 'public, max-age=2700',
         },
       })
     }
@@ -233,7 +521,7 @@ export default async function handler(req) {
     })
   }
 
-  let entry = await resolveStreamUrl(videoId)
+  let entry = await resolveStreamUrl(videoId, resolveOpts)
 
   if (!entry?.streamUrl) {
     return new Response(req.method === 'HEAD' ? null : JSON.stringify({ error: 'No stream available for track' }), {
@@ -255,11 +543,12 @@ export default async function handler(req) {
       signal: AbortSignal.timeout(10000),
     })
 
-    // If upstream expired (403/410), invalidate cache and re-resolve once
+    // If upstream expired (403/410), invalidate cache & visitorData and re-resolve once
     if (upstreamRes.status === 403 || upstreamRes.status === 410) {
       await upstreamRes.body?.cancel?.().catch(() => {})
       streamCache.delete(videoId)
-      entry = await resolveStreamUrl(videoId)
+      resetVisitorData()
+      entry = await resolveStreamUrl(videoId, { ...resolveOpts, bypassCache: true })
       if (!entry?.streamUrl) {
         return new Response(req.method === 'HEAD' ? null : JSON.stringify({ error: 'Stream expired and unavailable' }), {
           status: 404,
@@ -279,6 +568,7 @@ export default async function handler(req) {
       await upstreamRes.body?.cancel?.().catch(() => {})
       if (upstreamRes.status === 403 || upstreamRes.status === 410) {
         streamCache.delete(videoId)
+        resetVisitorData()
       }
       const errStatus = upstreamRes.status === 416 ? 416 : upstreamRes.status === 404 ? 404 : 502
       return new Response(
@@ -297,7 +587,8 @@ export default async function handler(req) {
     const responseHeaders = new Headers(CORS_HEADERS)
     responseHeaders.set('Content-Type', upstreamRes.headers.get('content-type') || entry.mimeType || 'audio/mp4')
     responseHeaders.set('Accept-Ranges', 'bytes')
-    responseHeaders.set('Cache-Control', 'public, max-age=3600, s-maxage=3600')
+    responseHeaders.set('Vary', 'Range')
+    responseHeaders.set('Cache-Control', bypassCache ? 'no-store' : 'public, max-age=3600')
     if (entry.approxDurationMs > 0) {
       responseHeaders.set('X-Track-Duration', String(Math.round(Number(entry.approxDurationMs) / 1000)))
     }
@@ -327,7 +618,25 @@ export default async function handler(req) {
       })
     }
 
-    // Client did not send Range: only return 200 when full content starts at byte 0
+    // Client did not send Range: only return 200 when upstream sends a complete byte-0..total response;
+    // preserve 206 + Content-Range if upstream returned a partial subrange so audio is never truncated.
+    if (upstreamRes.status === 206 && contentRange) {
+      const m = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(contentRange)
+      const startByte = m ? Number(m[1]) : 0
+      const endByte = m ? Number(m[2]) : -1
+      const totalBytes = m && m[3] !== '*' ? Number(m[3]) : -1
+      const isCompleteFromZero = startByte === 0 && totalBytes > 0 && endByte + 1 === totalBytes
+      if (!isCompleteFromZero) {
+        responseHeaders.set('Content-Range', contentRange)
+        const partLen = upstreamRes.headers.get('content-length')
+        if (partLen) responseHeaders.set('Content-Length', partLen)
+        return new Response(upstreamRes.body, {
+          status: 206,
+          headers: responseHeaders,
+        })
+      }
+    }
+
     const contentLength = upstreamRes.headers.get('content-length') || totalLength
     if (contentLength) responseHeaders.set('Content-Length', contentLength)
 

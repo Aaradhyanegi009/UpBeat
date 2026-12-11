@@ -51,19 +51,28 @@ export function resetStorage() {
 
 export function withWindowStub(fn) {
   const prevWindow = globalThis.window
+  const restore = () => {
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
+  }
   globalThis.window = {
     location: { origin: 'https://upbeat.example.com', pathname: '/', search: '', hash: '', port: '' },
     localStorage: localStore,
     sessionStorage: sessionStore
   }
   try {
-    return fn()
-  } finally {
-    if (prevWindow === undefined) {
-      delete globalThis.window
-    } else {
-      globalThis.window = prevWindow
+    const out = fn()
+    if (out && typeof out.then === 'function') {
+      return out.finally(restore)
     }
+    restore()
+    return out
+  } catch (err) {
+    restore()
+    throw err
   }
 }
 

@@ -56,6 +56,9 @@ def _invalidate_window_cache(video_id: str) -> None:
         stale = [k for k in _PARTIAL_WINDOW_CACHE if k[0] == video_id]
         for k in stale:
             _PARTIAL_WINDOW_CACHE.pop(k, None)
+        idle_locks = [k for k, lk in _WINDOW_INFLIGHT_LOCKS.items() if k[0] == video_id and not lk.locked()]
+        for k in idle_locks:
+            _WINDOW_INFLIGHT_LOCKS.pop(k, None)
 
 
 def _get_or_fetch_aligned_window(
@@ -69,17 +72,22 @@ def _get_or_fetch_aligned_window(
     title: str,
     artist: str,
     expected_duration: int,
-) -> Optional[bytes]:
+) -> Tuple[Optional[bytes], str, str]:
     """
     Fetches & caches a 1 MB aligned byte window for sequential small-Range browser/WKWebView
-    requests (e.g. Apple AVFoundation 64 KB chunks), deduplicating concurrent range fetches.
+    requests (e.g. Apple AVFoundation 64 KB chunks), deduplicating concurrent range fetches
+    and propagating refreshed (active_url, active_ua).
     """
     cache_key = (video_id, win_start)
     with _WINDOW_CACHE_LOCK:
         cached = _PARTIAL_WINDOW_CACHE.get(cache_key)
         if cached and cached[0] == stream_url:
             _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
-            return cached[1]
+            return cached[1], stream_url, ua
+        if len(_WINDOW_INFLIGHT_LOCKS) > 256:
+            idle_keys = [k for k, lk in _WINDOW_INFLIGHT_LOCKS.items() if k != cache_key and not lk.locked()]
+            for k in idle_keys[:128]:
+                _WINDOW_INFLIGHT_LOCKS.pop(k, None)
         win_lock = _WINDOW_INFLIGHT_LOCKS.setdefault(cache_key, threading.Lock())
 
     with win_lock:
@@ -87,19 +95,21 @@ def _get_or_fetch_aligned_window(
             cached = _PARTIAL_WINDOW_CACHE.get(cache_key)
             if cached and cached[0] == stream_url:
                 _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
-                return cached[1]
+                return cached[1], stream_url, ua
 
         win_end = min(win_start + _STREAM_CHUNK_BYTES - 1, total_size - 1)
+        expected_win_len = max(0, win_end - win_start + 1)
         active_url = stream_url
         active_ua = ua
         for attempt in range(2):
-            r = _STREAM_HTTP_SESSION.get(
-                active_url,
-                headers={"User-Agent": active_ua, "Range": f"bytes={win_start}-{win_end}"},
-                stream=True,
-                timeout=15,
-            )
+            r = None
             try:
+                r = _STREAM_HTTP_SESSION.get(
+                    active_url,
+                    headers={"User-Agent": active_ua, "Range": f"bytes={win_start}-{win_end}"},
+                    stream=True,
+                    timeout=15,
+                )
                 if r.status_code in (403, 410):
                     invalidate_fn(video_id)
                     _invalidate_window_cache(video_id)
@@ -109,32 +119,43 @@ def _get_or_fetch_aligned_window(
                             active_url = fresh["url"]
                             active_ua = fresh.get("ua", active_ua)
                             continue
-                    return None
+                    return None, active_url, active_ua
                 if r.status_code not in (200, 206):
-                    return None
+                    return None, active_url, active_ua
                 buf = bytearray()
                 for piece in r.iter_content(chunk_size=65536):
                     if piece:
                         buf.extend(piece)
                 data = bytes(buf)
-                if not data:
+                if not data or (expected_win_len > 0 and len(data) < expected_win_len):
                     if attempt == 0:
                         invalidate_fn(video_id)
+                        _invalidate_window_cache(video_id)
                         fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
                         if fresh and fresh.get("url"):
                             active_url = fresh["url"]
                             active_ua = fresh.get("ua", active_ua)
                             continue
-                    return None
+                    return (data if data else None), active_url, active_ua
                 with _WINDOW_CACHE_LOCK:
                     _PARTIAL_WINDOW_CACHE[cache_key] = (active_url, data)
                     _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
                     while len(_PARTIAL_WINDOW_CACHE) > _WINDOW_CACHE_MAX_WINDOWS:
                         _PARTIAL_WINDOW_CACHE.popitem(last=False)
-                return data
+                return data, active_url, active_ua
+            except ext_requests.RequestException:
+                if attempt == 0:
+                    invalidate_fn(video_id)
+                    fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                    if fresh and fresh.get("url"):
+                        active_url = fresh["url"]
+                        active_ua = fresh.get("ua", active_ua)
+                        continue
+                return None, active_url, active_ua
             finally:
-                r.close()
-    return None
+                if r is not None:
+                    r.close()
+    return None, stream_url, ua
 
 
 class FavoriteTrackRequest(BaseModel):
@@ -377,6 +398,8 @@ def stream_audio_query_endpoint(
     title: str = "",
     artist: str = "",
     expected_duration: int = 0,
+    retry: int = 0,
+    refresh: int = 0,
 ):
     """Query-parameter alias (/api/audio?id=...) matching Edge audio handler."""
     return stream_audio_endpoint(
@@ -385,12 +408,22 @@ def stream_audio_query_endpoint(
         title=title,
         artist=artist,
         expected_duration=expected_duration,
+        retry=retry,
+        refresh=refresh,
     )
 
 
 @router.get("/api/audio/{video_id}", operation_id="stream_audio_get")
 @router.head("/api/audio/{video_id}", operation_id="stream_audio_head")
-def stream_audio_endpoint(video_id: str, request: Request, title: str = "", artist: str = "", expected_duration: int = 0):
+def stream_audio_endpoint(
+    video_id: str,
+    request: Request,
+    title: str = "",
+    artist: str = "",
+    expected_duration: int = 0,
+    retry: int = 0,
+    refresh: int = 0,
+):
     """
     Streams the exact official audio track (m4a/mp4) from local offline cache
     or bounded 1 MB upstream range chunks.
@@ -399,6 +432,10 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
     local_path = _safe_cache_path(video_id)
     stream_lookup = resolve_main_attr("get_audio_stream_url", get_audio_stream_url)
     invalidate_fn = resolve_main_attr("invalidate_stream_cache", invalidate_stream_cache)
+
+    if retry or refresh:
+        invalidate_fn(video_id)
+        _invalidate_window_cache(video_id)
 
     prefetched_info: Optional[Dict[str, Any]] = None
     if not os.path.exists(local_path):
@@ -466,17 +503,24 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
     total_size = int(info.get("clen") or 0)
 
     if total_size <= 0:
-        probe = _STREAM_HTTP_SESSION.get(
-            stream_url,
-            headers={"User-Agent": ua, "Range": "bytes=0-1"},
-            stream=True,
-            timeout=10,
-        )
-        probe_status = probe.status_code
-        cr = probe.headers.get("Content-Range", "")
-        probe.close()
-        if probe_status in (403, 410):
+        try:
+            probe = _STREAM_HTTP_SESSION.get(
+                stream_url,
+                headers={"User-Agent": ua, "Range": "bytes=0-1"},
+                stream=True,
+                timeout=10,
+            )
+            probe_status = probe.status_code
+            cr = probe.headers.get("Content-Range", "")
+            cl_hdr = probe.headers.get("Content-Length", "")
+            probe.close()
+        except ext_requests.RequestException:
+            probe_status = 502
+            cr = ""
+            cl_hdr = ""
+        if probe_status in (403, 410) or probe_status >= 400:
             invalidate_fn(video_id)
+            _invalidate_window_cache(video_id)
             fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
             if not fresh or not fresh.get("url"):
                 raise HTTPException(status_code=502, detail="Upstream audio stream expired")
@@ -485,20 +529,33 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
             ua = info.get("ua", ua)
             total_size = int(info.get("clen") or 0)
             if total_size <= 0:
-                probe2 = _STREAM_HTTP_SESSION.get(
-                    stream_url,
-                    headers={"User-Agent": ua, "Range": "bytes=0-1"},
-                    stream=True,
-                    timeout=10,
-                )
-                cr = probe2.headers.get("Content-Range", "")
-                probe2.close()
-        if "/" in cr:
+                try:
+                    probe2 = _STREAM_HTTP_SESSION.get(
+                        stream_url,
+                        headers={"User-Agent": ua, "Range": "bytes=0-1"},
+                        stream=True,
+                        timeout=10,
+                    )
+                    probe2_status = probe2.status_code
+                    cr = probe2.headers.get("Content-Range", "")
+                    cl_hdr = probe2.headers.get("Content-Length", "")
+                    probe2.close()
+                except ext_requests.RequestException:
+                    probe2_status = 502
+                    cr = ""
+                    cl_hdr = ""
+                if probe2_status not in (200, 206):
+                    raise HTTPException(status_code=502, detail="Upstream audio stream unavailable")
+                probe_status = probe2_status
+        if total_size <= 0 and "/" in cr:
             try:
                 total_size = int(cr.split("/")[-1])
                 info["clen"] = total_size
             except ValueError:
                 total_size = 0
+        elif total_size <= 0 and probe_status == 200 and str(cl_hdr).isdigit():
+            total_size = int(cl_hdr)
+            info["clen"] = total_size
 
     range_header = request.headers.get("range") or request.headers.get("Range")
     try:
@@ -514,13 +571,15 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
     if info.get("duration"):
         resp_headers["X-Track-Duration"] = str(info["duration"])
     status_code = 206 if is_partial else 200
+    expected_content_len: Optional[int] = None
     if total_size > 0 and end is not None:
-        content_len = max(0, end - start + 1)
-        resp_headers["Content-Length"] = str(content_len)
+        expected_content_len = max(0, end - start + 1)
         if status_code == 206:
             resp_headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
 
     if request.method == "HEAD":
+        if expected_content_len is not None:
+            resp_headers["Content-Length"] = str(expected_content_len)
         return Response(
             content=b"",
             status_code=status_code,
@@ -528,42 +587,140 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
             headers=resp_headers,
         )
 
-    def _iter_chunks():
+    use_window_coalescing = (
+        end is not None
+        and total_size > 262144
+        and 16 < (end - start + 1) < _STREAM_CHUNK_BYTES
+    )
+    if use_window_coalescing:
+        buf = bytearray()
         pos = start
-        target_end = end
         active_url = stream_url
         active_ua = ua
-        stream_refresh_attempts = 0
-        use_window_coalescing = (
-            target_end is not None
-            and total_size > 262144
-            and 16 < (target_end - start + 1) < _STREAM_CHUNK_BYTES
+        while pos <= end:
+            win_start = (pos // _STREAM_CHUNK_BYTES) * _STREAM_CHUNK_BYTES
+            win_data, active_url, active_ua = _get_or_fetch_aligned_window(
+                video_id,
+                win_start,
+                total_size,
+                active_url,
+                active_ua,
+                stream_lookup,
+                invalidate_fn,
+                title,
+                artist,
+                expected_duration,
+            )
+            if not win_data:
+                raise HTTPException(status_code=502, detail="Upstream audio window unavailable")
+            offset = pos - win_start
+            take_end = min(len(win_data), end - win_start + 1)
+            if offset >= take_end:
+                raise HTTPException(status_code=502, detail="Upstream audio window truncated")
+            slice_bytes = win_data[offset:take_end]
+            buf.extend(slice_bytes)
+            pos += len(slice_bytes)
+        payload = bytes(buf)
+        resp_headers["Content-Length"] = str(len(payload))
+        return Response(
+            content=payload,
+            status_code=status_code,
+            media_type=info.get("mime", "audio/mp4"),
+            headers=resp_headers,
         )
-        if use_window_coalescing:
-            while pos <= target_end:
-                win_start = (pos // _STREAM_CHUNK_BYTES) * _STREAM_CHUNK_BYTES
-                win_data = _get_or_fetch_aligned_window(
-                    video_id,
-                    win_start,
-                    total_size,
-                    active_url,
-                    active_ua,
-                    stream_lookup,
-                    invalidate_fn,
-                    title,
-                    artist,
-                    expected_duration,
-                )
-                if not win_data:
-                    break
-                offset = pos - win_start
-                take_end = min(len(win_data), target_end - win_start + 1)
-                if offset >= take_end:
-                    break
-                slice_bytes = win_data[offset:take_end]
-                pos += len(slice_bytes)
-                yield slice_bytes
-            return
+
+    # Pre-fetch first chunk before committing response headers so an upstream 403/timeout
+    # never triggers h11 LocalProtocolError("Too little data for declared Content-Length").
+    first_chunk_end = (
+        min(start + _STREAM_CHUNK_BYTES - 1, end)
+        if end is not None
+        else (start + _STREAM_CHUNK_BYTES - 1)
+    )
+    active_url = stream_url
+    active_ua = ua
+    stream_refresh_attempts = 0
+    initial_bytes = b""
+    while True:
+        r0 = None
+        try:
+            r0 = _STREAM_HTTP_SESSION.get(
+                active_url,
+                headers={"User-Agent": active_ua, "Range": f"bytes={start}-{first_chunk_end}"},
+                stream=True,
+                timeout=15,
+            )
+            if r0.status_code in (403, 410):
+                invalidate_fn(video_id)
+                _invalidate_window_cache(video_id)
+                if stream_refresh_attempts < 2:
+                    stream_refresh_attempts += 1
+                    fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                    if fresh and fresh.get("url"):
+                        active_url = fresh["url"]
+                        active_ua = fresh.get("ua", active_ua)
+                        continue
+                raise HTTPException(status_code=502, detail="Upstream audio stream expired")
+            if r0.status_code not in (200, 206) or (r0.status_code == 200 and start > 0):
+                raise HTTPException(status_code=502, detail=f"Upstream audio error ({r0.status_code})")
+            max_initial = (first_chunk_end - start + 1) if r0.status_code == 200 else _STREAM_CHUNK_BYTES
+            buf0 = bytearray()
+            for piece in r0.iter_content(chunk_size=65536):
+                if piece:
+                    if r0.status_code == 200 and len(buf0) + len(piece) > max_initial:
+                        need = max_initial - len(buf0)
+                        if need > 0:
+                            buf0.extend(piece[:need])
+                        break
+                    buf0.extend(piece)
+            initial_bytes = bytes(buf0)
+            if not initial_bytes and stream_refresh_attempts < 2:
+                stream_refresh_attempts += 1
+                invalidate_fn(video_id)
+                fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                if fresh and fresh.get("url"):
+                    active_url = fresh["url"]
+                    active_ua = fresh.get("ua", active_ua)
+                    continue
+            if not initial_bytes:
+                raise HTTPException(status_code=502, detail="Upstream audio stream empty")
+            break
+        except ext_requests.RequestException:
+            if stream_refresh_attempts < 2:
+                stream_refresh_attempts += 1
+                invalidate_fn(video_id)
+                fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                if fresh and fresh.get("url"):
+                    active_url = fresh["url"]
+                    active_ua = fresh.get("ua", active_ua)
+                    continue
+            raise HTTPException(status_code=502, detail="Upstream audio connection error")
+        finally:
+            if r0 is not None:
+                r0.close()
+
+    next_pos = start + len(initial_bytes)
+    single_chunk_complete = (
+        (end is not None and next_pos > end)
+        or (end is None and len(initial_bytes) < _STREAM_CHUNK_BYTES)
+    )
+    if single_chunk_complete:
+        resp_headers["Content-Length"] = str(len(initial_bytes))
+        return Response(
+            content=initial_bytes,
+            status_code=status_code,
+            media_type=info.get("mime", "audio/mp4"),
+            headers=resp_headers,
+        )
+
+    # Multi-chunk upstream range: omit Content-Length and rely on Transfer-Encoding: chunked + Content-Range
+    # so any upstream truncation or early close can never trigger h11 LocalProtocolError.
+    def _iter_chunks():
+        yield initial_bytes
+        pos = next_pos
+        target_end = end
+        cur_url = active_url
+        cur_ua = active_ua
+        refreshes = stream_refresh_attempts
 
         while target_end is None or pos <= target_end:
             chunk_end = (
@@ -571,21 +728,34 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
                 if target_end is not None
                 else (pos + _STREAM_CHUNK_BYTES - 1)
             )
-            r = _STREAM_HTTP_SESSION.get(
-                active_url,
-                headers={"User-Agent": active_ua, "Range": f"bytes={pos}-{chunk_end}"},
-                stream=True,
-                timeout=15,
-            )
+            r = None
             try:
+                r = _STREAM_HTTP_SESSION.get(
+                    cur_url,
+                    headers={"User-Agent": cur_ua, "Range": f"bytes={pos}-{chunk_end}"},
+                    stream=True,
+                    timeout=15,
+                )
                 if r.status_code in (403, 410):
                     invalidate_fn(video_id)
-                    if stream_refresh_attempts < 2:
-                        stream_refresh_attempts += 1
+                    _invalidate_window_cache(video_id)
+                    if refreshes < 3:
+                        refreshes += 1
                         fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
                         if fresh and fresh.get("url"):
-                            active_url = fresh["url"]
-                            active_ua = fresh.get("ua", active_ua)
+                            cur_url = fresh["url"]
+                            cur_ua = fresh.get("ua", cur_ua)
+                            continue
+                    break
+                if r.status_code == 200 and pos > 0:
+                    invalidate_fn(video_id)
+                    _invalidate_window_cache(video_id)
+                    if refreshes < 3:
+                        refreshes += 1
+                        fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                        if fresh and fresh.get("url"):
+                            cur_url = fresh["url"]
+                            cur_ua = fresh.get("ua", cur_ua)
                             continue
                     break
                 if r.status_code not in (200, 206):
@@ -594,22 +764,33 @@ def stream_audio_endpoint(video_id: str, request: Request, title: str = "", arti
                 for piece in r.iter_content(chunk_size=65536):
                     if piece:
                         received += len(piece)
+                        pos += len(piece)
                         yield piece
                 if received == 0:
-                    if target_end is not None and pos <= target_end and stream_refresh_attempts < 2:
-                        stream_refresh_attempts += 1
+                    if target_end is not None and pos <= target_end and refreshes < 3:
+                        refreshes += 1
                         invalidate_fn(video_id)
                         fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
                         if fresh and fresh.get("url"):
-                            active_url = fresh["url"]
-                            active_ua = fresh.get("ua", active_ua)
+                            cur_url = fresh["url"]
+                            cur_ua = fresh.get("ua", cur_ua)
                             continue
                     break
-                pos += received
                 if target_end is None and received < _STREAM_CHUNK_BYTES:
                     break
+            except ext_requests.RequestException:
+                if refreshes < 3:
+                    refreshes += 1
+                    invalidate_fn(video_id)
+                    fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+                    if fresh and fresh.get("url"):
+                        cur_url = fresh["url"]
+                        cur_ua = fresh.get("ua", cur_ua)
+                        continue
+                break
             finally:
-                r.close()
+                if r is not None:
+                    r.close()
 
     return StreamingResponse(
         _iter_chunks(),

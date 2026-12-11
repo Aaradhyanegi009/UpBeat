@@ -181,6 +181,23 @@ def _make_session() -> requests.Session:
 
 _SESSION = _make_session()
 
+_VISITOR_DATA_TTL = 1500.0
+_VISITOR_DATA_VALUE = ""
+_VISITOR_DATA_EXPIRES_AT = 0.0
+
+_VISIONOS_CLIENT_CONTEXT = {
+    "clientName": "VISIONOS",
+    "clientVersion": "1.02",
+    "deviceMake": "Apple",
+    "deviceModel": "RealityDevice17,1",
+    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    "osName": "visionOS",
+    "osVersion": "26.5.23O471",
+    "hl": "en",
+    "gl": "US",
+}
+_VISIONOS_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
 _IOS_CLIENT_CONTEXT = {
     "clientName": "IOS",
     "clientVersion": "20.10.4",
@@ -568,11 +585,69 @@ def get_video_duration(video_id: str) -> str:
     return ""
 
 
+def _get_visitor_data(force_refresh: bool = False) -> str:
+    """Retrieves and caches an anonymous YouTube visitorData token for VISIONOS requests."""
+    global _VISITOR_DATA_VALUE, _VISITOR_DATA_EXPIRES_AT
+    now = time.time()
+    with _CACHE_LOCK:
+        if not force_refresh and _VISITOR_DATA_VALUE and now < _VISITOR_DATA_EXPIRES_AT:
+            return _VISITOR_DATA_VALUE
+
+    token = ""
+    try:
+        resp = _SESSION.post(
+            "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            json={"context": {"client": _VISIONOS_CLIENT_CONTEXT}},
+            headers={
+                "User-Agent": _VISIONOS_UA,
+                "Content-Type": "application/json",
+                "Origin": "https://www.youtube.com",
+                "X-Youtube-Client-Name": "101",
+                "X-Youtube-Client-Version": "1.02",
+            },
+            timeout=4.0,
+        )
+        if resp.status_code == 200:
+            candidate = (resp.json().get("responseContext") or {}).get("visitorData") or ""
+            if isinstance(candidate, str) and len(candidate) > 8:
+                token = candidate
+    except Exception:
+        pass
+
+    if not token:
+        try:
+            sw = _SESSION.get(
+                "https://www.youtube.com/sw.js_data",
+                headers={"User-Agent": _VISIONOS_UA},
+                timeout=4.0,
+            )
+            if sw.status_code == 200:
+                m = re.search(r"Cgt[a-zA-Z0-9_-]{10,}", sw.text)
+                if m:
+                    token = m.group(0)
+        except Exception:
+            pass
+
+    if token:
+        with _CACHE_LOCK:
+            _VISITOR_DATA_VALUE = token
+            _VISITOR_DATA_EXPIRES_AT = time.time() + _VISITOR_DATA_TTL
+    elif force_refresh:
+        with _CACHE_LOCK:
+            _VISITOR_DATA_VALUE = ""
+            _VISITOR_DATA_EXPIRES_AT = 0.0
+    return token
+
+
 def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optional[int]:
     """
-    Verifies an upstream googlevideo URL can serve both byte 0 and past the ~1MB
-    poToken cutoff (~10s of AAC audio). Returns resolved total byte length, or None if blocked (403/410).
+    Verifies an upstream googlevideo URL can serve byte 0, past the ~1MB boundary,
+    and near-EOF (catching YouTube's partial-range 403/410 blocks on adaptive streams).
+    Returns resolved total byte length, or None if blocked (403/410/>=400) or unreachable.
     """
+    r0 = None
+    rmid = None
+    reof = None
     try:
         r0 = _SESSION.get(
             url,
@@ -582,7 +657,6 @@ def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optio
         )
         st0 = r0.status_code
         cr0 = r0.headers.get("Content-Range", "")
-        r0.close()
         if st0 in (403, 410) or st0 >= 400:
             return None
         total = declared_clen
@@ -600,98 +674,128 @@ def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optio
                 stream=True,
                 timeout=4.0,
             )
-            st_mid = rmid.status_code
-            rmid.close()
-            if st_mid in (403, 410) or st_mid >= 400:
+            if rmid.status_code in (403, 410) or rmid.status_code >= 400:
+                return None
+        if total > 2048:
+            eof_start = max(0, total - 1024)
+            reof = _SESSION.get(
+                url,
+                headers={"User-Agent": ua, "Range": f"bytes={eof_start}-{total - 1}"},
+                stream=True,
+                timeout=4.0,
+            )
+            if reof.status_code in (403, 410) or reof.status_code >= 400:
                 return None
         return total
     except Exception:
-        return declared_clen if declared_clen > 0 else 0
+        return None
+    finally:
+        for resp in (r0, rmid, reof):
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
 
 
 def _fast_innertube_audio(video_id: str) -> Optional[Dict[str, Any]]:
     """
     Ultra-fast stream resolution using direct Innertube player API
-    (Android and iOS clients). Verifies mid-file byte ranges to avoid ~10s 403 cutoffs.
+    (VISIONOS with visitorData primary, Android & iOS fallbacks).
+    Verifies byte-0, 1MB, and near-EOF byte ranges to reject 403-gated streams.
     """
     now = time.time()
     clients = [
-        (_ANDROID_CLIENT_CONTEXT, _ANDROID_UA),
-        (_IOS_CLIENT_CONTEXT, _IOS_UA),
+        ("VISIONOS", _VISIONOS_CLIENT_CONTEXT, _VISIONOS_UA),
+        ("ANDROID", _ANDROID_CLIENT_CONTEXT, _ANDROID_UA),
+        ("IOS", _IOS_CLIENT_CONTEXT, _IOS_UA),
     ]
-    for client_ctx, ua in clients:
-        try:
-            payload = {
-                "context": {"client": client_ctx},
-                "videoId": video_id,
-                "contentCheckOk": True,
-                "racyCheckOk": True,
-            }
-            resp = _SESSION.post(
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                json=payload,
-                headers={"User-Agent": ua, "Content-Type": "application/json"},
-                timeout=4.0,
-            )
-            if resp.status_code != 200:
-                continue
-            data = resp.json()
-            if data.get("playabilityStatus", {}).get("status") != "OK":
-                continue
+    for client_tag, client_ctx, ua in clients:
+        max_tries = 2 if client_tag == "VISIONOS" else 1
+        for attempt in range(max_tries):
+            try:
+                headers = {"User-Agent": ua, "Content-Type": "application/json"}
+                if client_tag == "VISIONOS":
+                    vdata = _get_visitor_data(force_refresh=(attempt == 1))
+                    headers["Origin"] = "https://www.youtube.com"
+                    headers["X-Youtube-Client-Name"] = "101"
+                    headers["X-Youtube-Client-Version"] = "1.02"
+                    if vdata:
+                        headers["X-Goog-Visitor-Id"] = vdata
 
-            streaming_data = data.get("streamingData", {})
-            progressive_formats = [
-                f for f in (streaming_data.get("formats") or []) if f.get("url")
-            ]
-            adaptive_formats = [
-                f
-                for f in (streaming_data.get("adaptiveFormats") or [])
-                if (f.get("mimeType") or "").startswith("audio/") and f.get("url")
-            ]
-            m4a = [f for f in adaptive_formats if "audio/mp4" in (f.get("mimeType") or "")]
-            non_he_m4a = sorted(
-                [
-                    f
-                    for f in m4a
-                    if f.get("itag") not in (139, 599)
-                    and "mp4a.40.5" not in (f.get("mimeType") or "")
-                ],
-                key=lambda x: -int(x.get("bitrate") or 0),
-            )
-            other_audio = sorted(
-                [f for f in adaptive_formats if f not in non_he_m4a],
-                key=lambda x: -int(x.get("bitrate") or 0),
-            )
-            prog_18 = [f for f in progressive_formats if f.get("itag") == 18]
-            prog_other = [f for f in progressive_formats if f.get("itag") != 18]
-
-            # Progressive itag 18 (MP4/AAC) does not suffer YouTube's 10s un-tokenized adaptive 403 cutoff;
-            # adaptive non-HE M4A and other audio formats serve as verified fallbacks.
-            candidates = prog_18 + prog_other + non_he_m4a + other_audio
-            if not candidates:
-                continue
-
-            vdetails = data.get("videoDetails", {})
-            sec = int(vdetails.get("lengthSeconds") or 0)
-            for cand in candidates:
-                declared_clen = int(cand.get("contentLength") or 0)
-                verified_clen = _probe_stream_full_range(cand["url"], ua, declared_clen)
-                if verified_clen is None:
-                    continue
-                raw_mime = (cand.get("mimeType") or "audio/mp4").split(";")[0].strip()
-                mime = "audio/mp4" if "mp4" in raw_mime else raw_mime
-                return {
-                    "url": cand["url"],
-                    "mime": mime,
-                    "clen": verified_clen,
-                    "ua": ua,
-                    "title": vdetails.get("title", ""),
-                    "uploader": vdetails.get("author", ""),
-                    "duration": sec,
-                    "ts": now,
+                payload = {
+                    "context": {"client": client_ctx},
+                    "videoId": video_id,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
                 }
-        except Exception:
-            pass
+                resp = _SESSION.post(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    json=payload,
+                    headers=headers,
+                    timeout=4.0,
+                )
+                if resp.status_code != 200:
+                    break
+                data = resp.json()
+                play_status = data.get("playabilityStatus", {}).get("status")
+                if play_status != "OK":
+                    if client_tag == "VISIONOS" and attempt == 0 and play_status == "LOGIN_REQUIRED":
+                        continue
+                    break
+
+                streaming_data = data.get("streamingData", {})
+                progressive_formats = [
+                    f for f in (streaming_data.get("formats") or []) if f.get("url")
+                ]
+                adaptive_formats = [
+                    f
+                    for f in (streaming_data.get("adaptiveFormats") or [])
+                    if (f.get("mimeType") or "").startswith("audio/") and f.get("url")
+                ]
+                m4a = [f for f in adaptive_formats if "audio/mp4" in (f.get("mimeType") or "")]
+                non_he_m4a = sorted(
+                    [
+                        f
+                        for f in m4a
+                        if f.get("itag") not in (139, 599)
+                        and "mp4a.40.5" not in (f.get("mimeType") or "")
+                    ],
+                    key=lambda x: -int(x.get("bitrate") or 0),
+                )
+                other_audio = sorted(
+                    [f for f in adaptive_formats if f not in non_he_m4a],
+                    key=lambda x: -int(x.get("bitrate") or 0),
+                )
+                prog_18 = [f for f in progressive_formats if f.get("itag") == 18]
+                prog_other = [f for f in progressive_formats if f.get("itag") != 18]
+
+                candidates = prog_18 + prog_other + non_he_m4a + other_audio
+                if not candidates:
+                    break
+
+                vdetails = data.get("videoDetails", {})
+                sec = int(vdetails.get("lengthSeconds") or 0)
+                for cand in candidates[:3]:
+                    declared_clen = int(cand.get("contentLength") or 0)
+                    verified_clen = _probe_stream_full_range(cand["url"], ua, declared_clen)
+                    if verified_clen is None:
+                        continue
+                    raw_mime = (cand.get("mimeType") or "audio/mp4").split(";")[0].strip()
+                    mime = "audio/mp4" if "mp4" in raw_mime else raw_mime
+                    return {
+                        "url": cand["url"],
+                        "mime": mime,
+                        "clen": verified_clen,
+                        "ua": ua,
+                        "title": vdetails.get("title", ""),
+                        "uploader": vdetails.get("author", ""),
+                        "duration": sec,
+                        "ts": now,
+                    }
+                break
+            except Exception:
+                break
     return None
 
 

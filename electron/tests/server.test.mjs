@@ -402,3 +402,173 @@ test('lyrics endpoint supports /api/get duration lookup, /api/search fallback, a
     fs.rmSync(ws.root, { recursive: true, force: true })
   }
 })
+
+test('innertube visitor_id allowlist, VISIONOS header matching, and /api/audio ?retry=1 cache bypass', async () => {
+  const ws = createTempWorkspace()
+  const port = await getFreePort()
+  const { server, url } = await startServer({
+    portCandidates: [port],
+    staticDir: ws.staticDir,
+    userDataDir: ws.userDataDir
+  })
+
+  const origFetch = globalThis.fetch
+  const VISIONOS_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+  const ANDROID_UA =
+    'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip'
+
+  let visitorCallCount = 0
+  let playerCallCount = 0
+  let lastInnertubeHeaders = null
+
+  try {
+    globalThis.fetch = async (target, opts = {}) => {
+      const targetStr = String(target)
+      if (targetStr.startsWith(url)) {
+        return origFetch(target, opts)
+      }
+      assert.ok(opts?.signal, 'upstream fetch must pass an AbortSignal timeout')
+
+      if (targetStr.startsWith('https://www.youtube.com/youtubei/v1/visitor_id')) {
+        visitorCallCount += 1
+        lastInnertubeHeaders = opts.headers || {}
+        return new Response(
+          JSON.stringify({ responseContext: { visitorData: `CgtServerVisitor_${visitorCallCount}` } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      if (targetStr.startsWith('https://www.youtube.com/youtubei/v1/player')) {
+        lastInnertubeHeaders = opts.headers || {}
+        const parsed = JSON.parse(opts.body)
+        if (parsed.videoId === 'JioFbVid001') {
+          return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+        }
+        playerCallCount += 1
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { lengthSeconds: '185' },
+            streamingData: {
+              adaptiveFormats: [
+                {
+                  itag: 140,
+                  mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                  contentLength: '8',
+                  url: `https://cdn.example.test/retry_stream_${playerCallCount}.m4a`
+                }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      if (targetStr.startsWith('https://cdn.example.test/retry_stream_')) {
+        const idx = targetStr.endsWith('_1.m4a') ? '1' : '2'
+        return new Response(Buffer.from(`STREAM_${idx}`), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mp4', 'Content-Length': '8' }
+        })
+      }
+
+      if (targetStr.startsWith('https://saavn.sumit.co/api/search/songs')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              results: [
+                {
+                  name: 'Blinding Lights',
+                  duration: 200,
+                  artists: { primary: [{ name: 'The Weeknd' }] },
+                  downloadUrl: [{ quality: '320kbps', url: 'https://saavn.example.test/blinding_320.m4a' }]
+                }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      if (targetStr === 'https://saavn.example.test/blinding_320.m4a') {
+        return new Response(Buffer.from('SAAVN_OK'), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mp4', 'Content-Length': '8' }
+        })
+      }
+
+      throw new Error(`Unexpected upstream URL in test: ${targetStr}`)
+    }
+
+    // 1. visitor_id is allowed on /api/innertube and matches VISIONOS headers + X-Goog-Visitor-Id
+    const visRes = await origFetch(`${url}/api/innertube`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: 'visitor_id',
+        service: 'youtube',
+        visitorData: 'CgtPassThrough01',
+        body: { context: { client: { clientName: 'VISIONOS', clientVersion: '1.02' } } }
+      })
+    })
+    assert.equal(visRes.status, 200)
+    assert.equal(lastInnertubeHeaders['User-Agent'], VISIONOS_UA)
+    assert.equal(lastInnertubeHeaders.Origin, 'https://www.youtube.com')
+    assert.equal(lastInnertubeHeaders['X-Youtube-Client-Name'], '101')
+    assert.equal(lastInnertubeHeaders['X-Youtube-Client-Version'], '1.02')
+    assert.equal(lastInnertubeHeaders['X-Goog-Visitor-Id'], 'CgtPassThrough01')
+
+    // ANDROID client UA matching on /api/innertube
+    const andRes = await origFetch(`${url}/api/innertube`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: 'player',
+        service: 'youtube',
+        body: { context: { client: { clientName: 'ANDROID' } } }
+      })
+    })
+    assert.equal(andRes.status, 200)
+    assert.equal(lastInnertubeHeaders['User-Agent'], ANDROID_UA)
+
+    // Reset counters after innertube checks
+    visitorCallCount = 0
+    playerCallCount = 0
+
+    // 2. First /api/audio/:id populates streamCache & visitorCache
+    const a1 = await origFetch(`${url}/api/audio/aBcDeFgHiJ1`)
+    assert.equal(a1.status, 200)
+    assert.equal(await a1.text(), 'STREAM_1')
+    assert.equal(visitorCallCount, 1)
+    assert.equal(playerCallCount, 1)
+
+    // 3. Query route /api/audio?id=... without ?retry=1 hits streamCache
+    const a2 = await origFetch(`${url}/api/audio?id=aBcDeFgHiJ1`)
+    assert.equal(a2.status, 200)
+    assert.equal(await a2.text(), 'STREAM_1')
+    assert.equal(playerCallCount, 1)
+
+    // 4. Query route /api/audio?id=...&retry=1 bypasses streamCache and resets visitorData
+    const a3 = await origFetch(`${url}/api/audio?id=aBcDeFgHiJ1&retry=1`)
+    assert.equal(a3.status, 200)
+    assert.equal(await a3.text(), 'STREAM_2')
+    assert.equal(visitorCallCount, 2)
+    assert.equal(playerCallCount, 2)
+
+    // 5. JioSaavn fallback when all YouTube clients fail
+    const sRes = await origFetch(
+      `${url}/api/audio/JioFbVid001?title=Blinding%20Lights&artist=The%20Weeknd&expected_duration=200`
+    )
+    assert.equal(sRes.status, 200)
+    assert.equal(await sRes.text(), 'SAAVN_OK')
+  } finally {
+    globalThis.fetch = origFetch
+    server.closeAllConnections?.()
+    await new Promise((r) => server.close(r))
+    fs.rmSync(ws.root, { recursive: true, force: true })
+  }
+})
