@@ -911,7 +911,7 @@ function startServer(options = {}) {
   const staticDir = path.resolve(options.staticDir || path.join(__dirname, '../frontend/dist'))
   const staticPrefix = staticDir.endsWith(path.sep) ? staticDir : `${staticDir}${path.sep}`
   const userDataDir = options.userDataDir || path.join(__dirname, 'userData')
-  const version = options.version || '8.0.0'
+  const version = options.version || '1.0.1'
 
   if (!fs.existsSync(userDataDir)) {
     try { fs.mkdirSync(userDataDir, { recursive: true }) } catch {}

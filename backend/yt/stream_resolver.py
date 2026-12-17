@@ -444,7 +444,7 @@ def get_audio_stream_url(
                 resolved_alt = fast_info.get("video_id")
                 if resolved_alt and resolved_alt != video_id:
                     _stream_cache_set(resolved_alt, fast_info)
-                return fast_info
+                return copy.deepcopy(fast_info)
         except Exception as e:
             print(f"Innertube audio error for {video_id}: {e}")
 
@@ -457,7 +457,7 @@ def get_audio_stream_url(
                 resolved_alt = cloud_info.get("video_id")
                 if resolved_alt and resolved_alt != video_id:
                     _stream_cache_set(resolved_alt, cloud_info)
-                return cloud_info
+                return copy.deepcopy(cloud_info)
         except Exception as e:
             print(f"Cloud fallback audio error for {video_id}: {e}")
 
@@ -528,7 +528,9 @@ def resolve_tracks_batch(tracks: List[Dict]) -> List[Dict]:
             track["embed_url"] = ""
 
         if (not track.get("duration_text") or track.get("duration_text") in ("--:--", "3:30", "3:42", "3:00", "8:29", "8:08")) and track.get("video_id"):
-            track["duration_text"] = get_video_duration(track["video_id"])
+            real_d = get_video_duration(track["video_id"])
+            if real_d:
+                track["duration_text"] = real_d
         return track
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:

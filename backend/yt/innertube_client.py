@@ -161,6 +161,30 @@ def register_prefetch_hook(fn: Callable[[List[str]], None]) -> None:
     _PREFETCH_HOOK = fn
 
 
+class _ThreadLocalSession:
+    """Thread-local proxy lazily creating an isolated requests.Session per worker thread."""
+
+    def __init__(self, factory: Callable[[], requests.Session]) -> None:
+        self._factory = factory
+        self._local = threading.local()
+
+    def _session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = self._factory()
+            self._local.session = sess
+        return sess
+
+    def get(self, *args: Any, **kwargs: Any) -> requests.Response:
+        return self._session().get(*args, **kwargs)
+
+    def post(self, *args: Any, **kwargs: Any) -> requests.Response:
+        return self._session().post(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session(), name)
+
+
 def _make_session() -> requests.Session:
     """Creates a pooled requests.Session configured for Innertube endpoints."""
     s = requests.Session()
@@ -179,7 +203,8 @@ def _make_session() -> requests.Session:
     return s
 
 
-_SESSION = _make_session()
+_SESSION = _ThreadLocalSession(_make_session)
+_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="upbeat-probe")
 
 _VISITOR_DATA_TTL = 1500.0
 _VISITOR_DATA_VALUE = ""
@@ -646,8 +671,7 @@ def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optio
     Returns resolved total byte length, or None if blocked (403/410/>=400) or unreachable.
     """
     r0 = None
-    rmid = None
-    reof = None
+    total = declared_clen
     try:
         r0 = _SESSION.get(
             url,
@@ -659,7 +683,6 @@ def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optio
         cr0 = r0.headers.get("Content-Range", "")
         if st0 in (403, 410) or st0 >= 400:
             return None
-        total = declared_clen
         if "/" in cr0:
             try:
                 parsed = int(cr0.split("/")[-1])
@@ -667,35 +690,60 @@ def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optio
                     total = parsed
             except ValueError:
                 pass
-        if total > 1048576:
-            rmid = _SESSION.get(
-                url,
-                headers={"User-Agent": ua, "Range": "bytes=1048576-1048576"},
-                stream=True,
-                timeout=4.0,
-            )
-            if rmid.status_code in (403, 410) or rmid.status_code >= 400:
-                return None
-        if total > 2048:
-            eof_start = max(0, total - 1024)
-            reof = _SESSION.get(
-                url,
-                headers={"User-Agent": ua, "Range": f"bytes={eof_start}-{total - 1}"},
-                stream=True,
-                timeout=4.0,
-            )
-            if reof.status_code in (403, 410) or reof.status_code >= 400:
-                return None
-        return total
     except Exception:
         return None
     finally:
-        for resp in (r0, rmid, reof):
+        if r0 is not None:
+            try:
+                r0.close()
+            except Exception:
+                pass
+
+    ranges: List[str] = []
+    if total > 1048576:
+        ranges.append("bytes=1048576-1048576")
+    if total > 2048:
+        eof_start = max(0, total - 1024)
+        ranges.append(f"bytes={eof_start}-{total - 1}")
+
+    if not ranges:
+        return total
+
+    def _check_range(rng: str) -> bool:
+        resp = None
+        try:
+            resp = _SESSION.get(
+                url,
+                headers={"User-Agent": ua, "Range": rng},
+                stream=True,
+                timeout=4.0,
+            )
+            st = resp.status_code
+            return not (st in (403, 410) or st >= 400)
+        except Exception:
+            return False
+        finally:
             if resp is not None:
                 try:
                     resp.close()
                 except Exception:
                     pass
+
+    futures: List[concurrent.futures.Future] = []
+    completed_ok = False
+    try:
+        futures = [_PROBE_POOL.submit(_check_range, rng) for rng in ranges]
+        for fut in concurrent.futures.as_completed(futures, timeout=12.0):
+            if not fut.result():
+                return None
+        completed_ok = True
+        return total
+    except (Exception, concurrent.futures.CancelledError):
+        return None
+    finally:
+        if not completed_ok:
+            for pending in futures:
+                pending.cancel()
 
 
 def _fast_innertube_audio(video_id: str) -> Optional[Dict[str, Any]]:

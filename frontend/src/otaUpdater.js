@@ -2,7 +2,7 @@ import { Capacitor } from '@capacitor/core'
 import { CapacitorUpdater } from '@capgo/capacitor-updater'
 
 const GITHUB_REPO = 'AaradhyaNegi009/UpBeat'
-const CURRENT_BUILTIN_VERSION = 'v8.0.0'
+const CURRENT_BUILTIN_VERSION = 'v1.0.1'
 const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i
 const OTA_FETCH_TIMEOUT_MS = 8000
 
@@ -344,17 +344,37 @@ export async function applyOtaBundle(downloadUrl, version, checksum = '', fallba
   }
 }
 
+function parseVersionParts(ver) {
+  return String(ver || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0)
+}
+
+function isLegacyPreReset(parts) {
+  const major = parts[0] || 0
+  const minor = parts[1] || 0
+  const patch = parts[2] || 0
+  return major >= 5 && (major <= 7 || (major === 8 && minor === 0 && patch === 0))
+}
+
 /**
- * Helper to check if new tag is higher version (supports 3 or 4 segments e.g. v5.1.3.2)
+ * Helper to check if new tag is higher version (supports 3 or 4 segments e.g. v5.1.3.2),
+ * accounting for the post-v8.0.0 hotfix version reset to v1.0.1.
  */
-function isVersionNewer(newVer, currentVer) {
-  if (!newVer || !currentVer) return false
-  if (newVer === currentVer) return false
+export function isVersionNewer(newVer, currentVer) {
+  if (!newVer || !currentVer || newVer === currentVer) return false
   if (currentVer === 'builtin') return true
 
-  const clean = (v) => v.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0)
-  const nParts = clean(newVer)
-  const cParts = clean(currentVer)
+  const nParts = parseVersionParts(newVer)
+  const cParts = parseVersionParts(currentVer)
+  const newIsLegacy = isLegacyPreReset(nParts)
+  const curIsLegacy = isLegacyPreReset(cParts)
+
+  if (!newIsLegacy && curIsLegacy) return true
+  if (newIsLegacy && !curIsLegacy) return false
+
   const len = Math.max(nParts.length, cParts.length, 3)
 
   for (let i = 0; i < len; i++) {

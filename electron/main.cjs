@@ -208,7 +208,7 @@ async function createWindow() {
       preferredPort: DEFAULT_PORT,
       staticDir,
       userDataDir,
-      version: app.getVersion() || '8.0.0'
+      version: app.getVersion() || '1.0.1'
     })
     internalServer = srv.server
     serverUrl = srv.url

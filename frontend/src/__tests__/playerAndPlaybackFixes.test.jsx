@@ -17,6 +17,9 @@ vi.mock('peerjs', () => {
 
 import PlayerBar from '../components/PlayerBar'
 import NowPlayingView from '../components/NowPlayingView'
+import { RightPanel } from '../ui/Panels'
+import { useLyrics, usePlaybackClock } from '../lyrics/Lyrics'
+import { clearLyricsCache, fetchTrackLyrics } from '../services/lyricsClient'
 import { useAudioPlayback } from '../hooks/useAudioPlayback'
 import { useJamSync } from '../hooks/useJamSync'
 import { TopBar } from '../ui/Shell'
@@ -40,6 +43,7 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
 
   beforeEach(() => {
     cleanup()
+    clearLyricsCache()
     localStorage.clear()
     sessionStorage.clear()
     delete window.YT
@@ -1049,5 +1053,929 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
       await vi.advanceTimersByTimeAsync(10500)
     })
     expect(onNext).toHaveBeenCalledTimes(1)
+  })
+
+  it('PlayerBar applies deferred Jam track seek across alreadyPreloaded standby deck, resets playbackRate=1, and updates resolved duration', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const s = String(url)
+      if (s.includes('/api/audio-info/trackOne001')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/trackOne001', duration: 200 })
+        }
+      }
+      if (s.includes('/api/audio-info/trackTwo002')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            url: 'http://localhost:8000/api/audio/trackTwo002',
+            video_id: 'trackTwo002',
+            duration: 185
+          })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const onTrackResolved = vi.fn()
+    const t1 = { video_id: 'trackOne001', title: 'Track One', artist: 'Artist A', duration_text: '3:20' }
+    const t2 = { video_id: 'trackTwo002', title: 'Track Two', artist: 'Artist B', duration_text: '3:30' }
+
+    const { container, rerender } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={t1}
+        upNextTrack={t2}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        onTrackResolved={onTrackResolved}
+        crossfadeSec={0}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    // Ramp active deck playbackRate during Jam, then preload Deck B with trackTwo002
+    window.UpBeatControls.setPlaybackRate(1.035)
+    const audios = Array.from(container.querySelectorAll('audio'))
+    const deckA = audios.find((a) => a.dataset.vid === 'trackOne001')
+    const deckB = audios.find((a) => a !== deckA)
+    expect(deckA.playbackRate).toBeCloseTo(1.035, 3)
+
+    Object.defineProperty(deckA, 'readyState', { value: 4, configurable: true })
+    Object.defineProperty(deckA, 'currentTime', { value: 186, configurable: true })
+    Object.defineProperty(deckA, 'duration', { value: 200, configurable: true })
+    fireEvent.timeUpdate(deckA)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    // Simulate prewarmed standby deck already at readyState >= 2 with non-zero stale time & playbackRate
+    deckB.dataset.standbyVid = 'trackTwo002'
+    deckB.setAttribute('src', 'http://localhost:8000/api/audio/trackTwo002?title=Track+Two&artist=Artist+B&expected_duration=210')
+    deckB.playbackRate = 0.965
+    Object.defineProperty(deckB, 'readyState', { value: 3, configurable: true })
+    Object.defineProperty(deckB, 'duration', { value: 185, configurable: true })
+
+    // Deferred seek targets trackTwo002 BEFORE React renders trackTwo002 -> must NOT seek deckA!
+    window.UpBeatControls.seekTo(48, true, 'trackTwo002')
+    expect(deckA.currentTime).toBe(186)
+
+    rerender(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={t2}
+        upNextTrack={null}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        onTrackResolved={onTrackResolved}
+        crossfadeSec={0}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120)
+    })
+
+    // Preloaded standby deck receives the deferred 48s seek, resets playbackRate=1, and propagates 185s placeholder override!
+    expect(deckB.dataset.vid).toBe('trackTwo002')
+    expect(Math.round(deckB.currentTime)).toBe(48)
+    expect(deckB.playbackRate).toBe(1)
+    expect(window.UpBeatControls.getDuration()).toBe(185)
+    expect(onTrackResolved).toHaveBeenCalledWith(t2, expect.objectContaining({ duration: 185, duration_text: '3:05' }))
+  })
+
+  it('NowPlayingView Watch Video syncs live iframe time back on close and RightPanel/useLyrics stay synced without flash', async () => {
+    localStorage.clear()
+    let postedMessages = []
+    const origSeek = window.UpBeatControls
+    const seekCalls = []
+    const playCalls = []
+    let mockTime = 12
+    let mockDur = 195
+    window.UpBeatControls = {
+      getCurrentTime: () => mockTime,
+      getTime: () => mockTime,
+      getDuration: () => mockDur,
+      seekTo: (sec) => seekCalls.push(sec),
+      forcePause: vi.fn(),
+      forcePlay: () => playCalls.push('play')
+    }
+
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes('lrclib.net')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            trackName: 'Sync Lyric Track',
+            artistName: 'Sync Artist',
+            duration: 195,
+            syncedLyrics: '[00:05.00] Line One\n[00:40.00] Line Two'
+          })
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({}) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      const track = { video_id: 'vidWatch001', title: 'Sync Lyric Track', artist: 'Sync Artist', duration_text: '3:15' }
+      let showVideo = false
+      const setShowVideo = vi.fn((next) => { showVideo = next })
+
+      const { rerender } = render(
+        <NowPlayingView
+          isOpen={true}
+          onClose={vi.fn()}
+          track={track}
+          resolvedVid="vidWatch001"
+          isPlaying={true}
+          isLoadingStream={false}
+          onTogglePlay={vi.fn()}
+          onNext={vi.fn()}
+          onPrev={vi.fn()}
+          effectiveDuration={195}
+          displayTime={12}
+          progressPct={6}
+          handleScrubStart={vi.fn()}
+          handleScrubChange={vi.fn()}
+          handleScrubEnd={vi.fn()}
+          albumColor={{ primary: '#fff', accent: '#fff', rgb: '255,255,255' }}
+          playbackMode="app"
+          showVideo={false}
+          setShowVideo={setShowVideo}
+          volume={80}
+          isMuted={false}
+        />
+      )
+
+      // Rerender in Watch Video mode -> iframe enables JS API and responds to infoDelivery time
+      rerender(
+        <NowPlayingView
+          isOpen={true}
+          onClose={vi.fn()}
+          track={track}
+          resolvedVid="vidWatch001"
+          isPlaying={true}
+          isLoadingStream={false}
+          onTogglePlay={vi.fn()}
+          onNext={vi.fn()}
+          onPrev={vi.fn()}
+          effectiveDuration={195}
+          displayTime={12}
+          progressPct={6}
+          handleScrubStart={vi.fn()}
+          handleScrubChange={vi.fn()}
+          handleScrubEnd={vi.fn()}
+          albumColor={{ primary: '#fff', accent: '#fff', rgb: '255,255,255' }}
+          playbackMode="app"
+          showVideo={true}
+          setShowVideo={setShowVideo}
+          volume={80}
+          isMuted={false}
+        />
+      )
+
+      const iframe = document.querySelector('iframe[title="Sync Lyric Track"]')
+      expect(iframe?.getAttribute('src')).toContain('enablejsapi=1')
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: { postMessage: (msg) => postedMessages.push(msg) },
+        configurable: true
+      })
+      fireEvent.load(iframe)
+      expect(postedMessages.some((m) => String(m).includes('"listening"'))).toBe(true)
+
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', {
+          origin: 'https://www.youtube-nocookie.com',
+          data: JSON.stringify({ event: 'infoDelivery', info: { currentTime: 64.5 } })
+        }))
+      })
+
+      // Switch to artwork via menu -> exits video mode and seeks audio to 64.5s!
+      fireEvent.click(screen.getByRole('button', { name: 'More options' }))
+      fireEvent.click(screen.getByText('Show artwork'))
+      expect(seekCalls).toEqual([64.5])
+      expect(playCalls.length).toBeGreaterThanOrEqual(1)
+
+      // usePlaybackClock reacts immediately to upbeat-playback-sync even while timers are idle
+      const { result: clockRes } = renderHook(() => usePlaybackClock(true))
+      expect(clockRes.current).toBe(12)
+      mockTime = 77
+      act(() => {
+        window.dispatchEvent(new CustomEvent('upbeat-playback-sync'))
+      })
+      expect(clockRes.current).toBe(77)
+
+      // useLyrics upgrades duration without flipping loading=true flash once lines exist
+      const { result: lyrRes, rerender: rerenderLyr } = renderHook(
+        ({ dur }) => useLyrics(track, dur),
+        { initialProps: { dur: 190 } }
+      )
+      await waitFor(() => expect(lyrRes.current.synced).toBe(true))
+      rerenderLyr({ dur: 205 })
+      expect(lyrRes.current.loading).toBe(false)
+      expect(lyrRes.current.synced).toBe(true)
+
+      // RightPanel mounts lyrics cleanly with duration fallback
+      render(
+        <RightPanel
+          track={track}
+          tab="lyrics"
+          setTab={vi.fn()}
+          onClose={vi.fn()}
+        />
+      )
+    } finally {
+      window.UpBeatControls = origSeek
+    }
+  })
+
+  it('useJamSync defers track-switch seek, skips buffering seek thrash, and App handles toggle_shuffle + Safari controls', async () => {
+    const seekCalls = []
+    const playCalls = []
+    let readiness = { vid: 'jamNew00001', readyState: 0, isLoading: true, currentTime: 0 }
+    window.UpBeatControls = {
+      getCurrentTime: () => readiness.currentTime,
+      seekTo: (...args) => seekCalls.push(args),
+      forcePlay: (...args) => playCalls.push(args),
+      forcePause: vi.fn(),
+      setPlaybackRate: vi.fn(),
+      getPlaybackReadiness: () => readiness
+    }
+
+    const currentTrackRef = { current: { video_id: 'jamOld00001', title: 'Old', artist: 'A' } }
+    const isPlayingRef = { current: true }
+    const queueRef = { current: [] }
+    const remoteJamGuardRef = { current: false }
+    const setHandlersSpy = vi.spyOn(jamManager, 'setHandlers')
+
+    renderHook(() =>
+      useJamSync({
+        currentTrack: currentTrackRef.current,
+        isPlaying: true,
+        queue: [],
+        setCurrentTrack: vi.fn(),
+        setIsPlaying: vi.fn(),
+        setQueue: vi.fn(),
+        currentTrackRef,
+        isPlayingRef,
+        queueRef,
+        handleNextRef: { current: vi.fn() },
+        handlePrevRef: { current: vi.fn() },
+        remoteJamGuardRef,
+        handlePlayTrack: vi.fn(),
+        playList: vi.fn(),
+        setPlayingFrom: vi.fn(),
+        googleUser: null,
+        showNotify: vi.fn()
+      })
+    )
+
+    const handlers = setHandlersSpy.mock.calls.at(-1)[0]
+    act(() => {
+      handlers.onRemoteSync(
+        {
+          track: { video_id: 'jamNew00001', title: 'New Track', artist: 'B' },
+          isPlaying: true,
+          currentTime: 30,
+          hostTimestamp: Date.now()
+        },
+        0
+      )
+    })
+    expect(seekCalls[0][2]).toBe('jamNew00001')
+    expect(seekCalls[0][0]).toBeGreaterThanOrEqual(30)
+
+    // Subsequent heartbeat with small delta while readyState < 2 must NOT thrash seekTo!
+    const seeksAfterChange = seekCalls.length
+    act(() => {
+      handlers.onRemoteSync(
+        {
+          track: { video_id: 'jamNew00001', title: 'New Track', artist: 'B' },
+          isPlaying: true,
+          currentTime: 31.2,
+          hostTimestamp: Date.now()
+        },
+        0
+      )
+    })
+    expect(seekCalls.length).toBe(seeksAfterChange)
+    setHandlersSpy.mockRestore()
+
+    // App Car toggle_shuffle flips state cleanly (even within same batch) + Space/N/P Safari shortcuts
+    cleanup()
+    const prevMatchMedia = window.matchMedia
+    window.matchMedia = (q) => ({
+      matches: String(q).includes('1024px'),
+      addEventListener() {},
+      removeEventListener() {}
+    })
+    localStorage.setItem('argon_onboarded_v2', '1')
+    localStorage.setItem('upbeat_onboarded_v1', 'done')
+    localStorage.setItem('upbeat_chart_prefs_v1', JSON.stringify(['Pop']))
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    window.location.hash = '#/'
+
+    const safariControlPayloads = []
+    vi.stubGlobal('fetch', vi.fn(async (url, opts) => {
+      const target = String(url)
+      if (target.includes('/api/safari/control')) {
+        try {
+          safariControlPayloads.push(JSON.parse(opts?.body || '{}'))
+        } catch {}
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ status: 'success' })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ status: 'success', tracks: [], favorites: [], blocks: [] }),
+        text: async () => ''
+      }
+    }))
+
+    try {
+      render(<App />)
+      await waitFor(() => expect(typeof window.onUpBeatCarAction).toBe('function'))
+
+      expect(screen.getByRole('button', { name: 'Shuffle off' })).toBeTruthy()
+      act(() => {
+        window.onUpBeatCarAction('toggle_shuffle', 'on')
+      })
+      const shuffleOnBtn = screen.getByRole('button', { name: 'Shuffle on' })
+      expect(shuffleOnBtn.getAttribute('aria-pressed')).toBe('true')
+
+      act(() => {
+        window.onUpBeatCarAction('toggle_shuffle', 'off')
+      })
+      const shuffleOffBtn = screen.getByRole('button', { name: 'Shuffle off' })
+      expect(shuffleOffBtn.getAttribute('aria-pressed')).toBeNull()
+
+      // Same-batch 'on' -> 'off' must NOT get stuck ON via stale closure!
+      act(() => {
+        window.onUpBeatCarAction('toggle_shuffle', 'on')
+        window.onUpBeatCarAction('toggle_shuffle', 'off')
+      })
+      expect(screen.getByRole('button', { name: 'Shuffle off' }).getAttribute('aria-pressed')).toBeNull()
+
+      // Switch App to playbackMode="safari" via Settings toggle and verify Space/n/p forward safari controls
+      act(() => {
+        window.location.hash = '#/settings'
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      })
+      const safariSwitch = await screen.findByRole('switch', { name: 'Play through Safari' })
+      fireEvent.click(safariSwitch)
+      expect(safariSwitch.getAttribute('aria-checked')).toBe('true')
+
+      fireEvent.keyDown(window, { code: 'Space', key: ' ' })
+      fireEvent.keyDown(window, { key: 'n' })
+      fireEvent.keyDown(window, { key: 'p' })
+
+      await waitFor(() => {
+        expect(safariControlPayloads.map((p) => p.action)).toEqual(['play_pause', 'next', 'prev'])
+      })
+    } finally {
+      window.location.hash = '#/'
+      window.matchMedia = prevMatchMedia
+    }
+  })
+
+  it('PlayerBar + handleTrackResolved + useJamSync preserves canonical video_id during alt_vid resolution, applies deferred 48s seek, and avoids Jam ping-pong', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    let origInfoCalls = 0
+    let altInfoCalls = 0
+
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const s = String(url)
+      if (s.includes('/api/audio-info/origVid0001')) {
+        origInfoCalls++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            url: 'http://localhost:8000/api/audio/origVid0001',
+            video_id: 'altVid00002',
+            duration: 210
+          })
+        }
+      }
+      if (s.includes('/api/audio-info/altVid00002')) {
+        altInfoCalls++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            url: 'http://localhost:8000/api/audio/altVid00002',
+            video_id: 'altVid00002',
+            duration: 210
+          })
+        }
+      }
+      if (s.includes('/api/search?q=')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            video_id: 'resolvedNoVid1',
+            title: 'No Vid Song',
+            artist: 'Artist Z',
+            duration_text: '3:20'
+          })
+        }
+      }
+      if (s.includes('/api/audio-info/resolvedNoVid1')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            url: 'http://localhost:8000/api/audio/resolvedNoVid1',
+            video_id: 'resolvedNoVid1',
+            duration: 200
+          })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const setHandlersSpy = vi.spyOn(jamManager, 'setHandlers')
+    let latestPlayback = null
+
+    function JamPlayerHarness() {
+      const [playlist, setPlaylist] = React.useState({
+        id: 'pl-jam',
+        title: 'Jam Mix',
+        tracks: [{ video_id: 'origVid0001', title: 'Jam Song', artist: 'Jam Artist', duration_text: '3:30' }]
+      })
+      const [favorites, setFavorites] = React.useState([])
+      const [queue, setQueue] = React.useState([])
+      const remoteJamGuardRef = React.useRef(false)
+      const playback = useAudioPlayback({
+        playlist,
+        setPlaylist,
+        favorites,
+        setFavorites,
+        extractedTracks: [],
+        offlineTracks: [],
+        queue,
+        setQueue,
+        activeTab: 'curator',
+        setPlayingFrom: vi.fn(),
+        remoteJamGuardRef,
+        onPushToSafari: vi.fn(),
+        showNotify: vi.fn()
+      })
+      useJamSync({
+        currentTrack: playback.currentTrack,
+        isPlaying: playback.isPlaying,
+        queue,
+        setCurrentTrack: playback.setCurrentTrack,
+        setIsPlaying: playback.setIsPlaying,
+        setQueue,
+        currentTrackRef: playback.currentTrackRef,
+        isPlayingRef: playback.isPlayingRef,
+        queueRef: playback.queueRef,
+        handleNextRef: playback.handleNextRef,
+        handlePrevRef: playback.handlePrevRef,
+        remoteJamGuardRef,
+        handlePlayTrack: playback.handlePlayTrack,
+        playList: playback.playList,
+        setPlayingFrom: vi.fn(),
+        googleUser: null,
+        showNotify: vi.fn()
+      })
+      latestPlayback = playback
+      return (
+        <PlayerBar
+          isDesktop={true}
+          playbackMode="app"
+          currentTrack={playback.currentTrack}
+          isPlaying={playback.isPlaying}
+          setIsPlaying={playback.setIsPlaying}
+          onTogglePlay={playback.handleTogglePlay}
+          onNext={playback.handleNext}
+          onPrev={playback.handlePrev}
+          onTrackResolved={playback.handleTrackResolved}
+          crossfadeSec={0}
+        />
+      )
+    }
+
+    try {
+      const { container } = render(<JamPlayerHarness />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20)
+      })
+      expect(window.UpBeatControls).toBeTruthy()
+      const handlers = setHandlersSpy.mock.calls.at(-1)[0]
+
+      // Remote Jam sync delivers origVid0001 at 48s before PlayerBar has rendered origVid0001
+      act(() => {
+        handlers.onRemoteSync(
+          {
+            track: { video_id: 'origVid0001', title: 'Jam Song', artist: 'Jam Artist' },
+            isPlaying: true,
+            currentTime: 48,
+            hostTimestamp: Date.now()
+          },
+          0
+        )
+      })
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+
+      // Canonical track.video_id must remain 'origVid0001' (NOT mutated to 'altVid00002')
+      expect(latestPlayback.currentTrack?.video_id).toBe('origVid0001')
+      expect(origInfoCalls).toBe(1)
+      expect(altInfoCalls).toBe(1)
+
+      // Active deck switched to altVid00002 and receives the deferred 48s seek on loadedmetadata
+      const audios = Array.from(container.querySelectorAll('audio'))
+      const activeDeck = audios.find((a) => a.dataset.vid === 'altVid00002')
+      expect(activeDeck).toBeTruthy()
+      Object.defineProperty(activeDeck, 'duration', { value: 210, configurable: true })
+      Object.defineProperty(activeDeck, 'readyState', { value: 4, configurable: true })
+      fireEvent.loadedMetadata(activeDeck)
+      expect(Math.round(activeDeck.currentTime)).toBe(48)
+
+      // Subsequent 2s JAM_SYNC heartbeats with video_id='origVid0001' must NOT reload or ping-pong
+      activeDeck.load.mockClear()
+      const infoCallsAfterLoad = origInfoCalls + altInfoCalls
+      for (let i = 1; i <= 3; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2000)
+        })
+        Object.defineProperty(activeDeck, 'currentTime', { value: 48 + i * 2, configurable: true })
+        fireEvent.timeUpdate(activeDeck)
+        act(() => {
+          handlers.onRemoteSync(
+            {
+              track: { video_id: 'origVid0001', title: 'Jam Song', artist: 'Jam Artist' },
+              isPlaying: true,
+              currentTime: 48 + i * 2,
+              hostTimestamp: Date.now()
+            },
+            0
+          )
+        })
+      }
+
+      expect(latestPlayback.currentTrack?.video_id).toBe('origVid0001')
+      expect(activeDeck.dataset.vid).toBe('altVid00002')
+      expect(activeDeck.load).not.toHaveBeenCalled()
+      expect(origInfoCalls + altInfoCalls).toBe(infoCallsAfterLoad)
+      expect(window.UpBeatControls.getPlaybackReadiness()).toEqual(
+        expect.objectContaining({ vid: 'origVid0001', streamVid: 'altVid00002', readyState: 4 })
+      )
+
+      // Also verify track starting WITHOUT video_id + deferred seek keeps pending seek across onTrackResolved
+      act(() => {
+        window.UpBeatControls.seekTo(32, true, 'resolvedNoVid1')
+        latestPlayback.setCurrentTrack({ title: 'No Vid Song', artist: 'Artist Z' })
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      expect(latestPlayback.currentTrack?.video_id).toBe('resolvedNoVid1')
+      const noVidDeck = audios.find((a) => a.dataset.vid === 'resolvedNoVid1')
+      expect(noVidDeck).toBeTruthy()
+      Object.defineProperty(noVidDeck, 'duration', { value: 200, configurable: true })
+      fireEvent.loadedMetadata(noVidDeck)
+      expect(Math.round(noVidDeck.currentTime)).toBe(32)
+    } finally {
+      setHandlersSpy.mockRestore()
+    }
+  })
+
+  it('PlayerBar sanitizeDuration preserves 45s tracks reporting 90s raw SBR duration while overriding 0:30 bogus metadata with 225s', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const s = String(url)
+      if (s.includes('/api/audio-info/shortSbr01')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/shortSbr01', duration: 45 })
+        }
+      }
+      if (s.includes('/api/audio-info/bogusShort02')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/bogusShort02', duration: 30 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const shortTrack = { video_id: 'shortSbr01', title: 'Short Interlude', artist: 'Artist A', duration_text: '0:45' }
+    const bogusTrack = { video_id: 'bogusShort02', title: 'Full Song', artist: 'Artist B', duration_text: '0:30' }
+
+    const { container, rerender } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={shortTrack}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const audios = Array.from(container.querySelectorAll('audio'))
+    const shortDeck = audios.find((a) => a.dataset.vid === 'shortSbr01')
+    expect(shortDeck).toBeTruthy()
+    Object.defineProperty(shortDeck, 'duration', { value: 90, configurable: true })
+    fireEvent.loadedMetadata(shortDeck)
+    fireEvent.durationChange(shortDeck)
+    expect(window.UpBeatControls.getDuration()).toBe(45)
+    expect(screen.getByText('0:45')).toBeTruthy()
+
+    rerender(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={bogusTrack}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const fullDeck = audios.find((a) => a.dataset.vid === 'bogusShort02')
+    expect(fullDeck).toBeTruthy()
+    Object.defineProperty(fullDeck, 'duration', { value: 225, configurable: true })
+    fireEvent.loadedMetadata(fullDeck)
+    fireEvent.durationChange(fullDeck)
+    expect(window.UpBeatControls.getDuration()).toBe(225)
+    expect(screen.getByText('3:45')).toBeTruthy()
+  })
+
+  it('PlayerBar Safari playback mode renders Play/Pause button and NowPlayingView from safariNowPlaying.isPlaying and lyricsClient rounds dur consistently', async () => {
+    const safariPaused = { isPlaying: false, title: 'S', artist: 'A', duration: 100, currentTime: 10 }
+    const safariPlaying = { isPlaying: true, title: 'S', artist: 'A', duration: 100, currentTime: 12 }
+    const track = { video_id: 'safVid001', title: 'S', artist: 'A', duration_text: '1:40' }
+    const onSafariControl = vi.fn()
+
+    const { rerender } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="safari"
+        safariNowPlaying={safariPaused}
+        onSafariControl={onSafariControl}
+        currentTrack={track}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    expect(screen.getByRole('button', { name: 'Play' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull()
+
+    rerender(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="safari"
+        safariNowPlaying={safariPlaying}
+        onSafariControl={onSafariControl}
+        currentTrack={track}
+        isPlaying={false}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Play' })).toBeNull()
+
+    // Mobile bar + NowPlayingView also reflect displayIsPlaying
+    rerender(
+      <PlayerBar
+        isDesktop={false}
+        playbackMode="safari"
+        safariNowPlaying={safariPaused}
+        onSafariControl={onSafariControl}
+        currentTrack={track}
+        isPlaying={true}
+        isNowPlayingOpen={true}
+        setIsNowPlayingOpen={vi.fn()}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+    expect(screen.getAllByRole('button', { name: 'Play' }).length).toBe(2)
+    expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull()
+
+    // lyricsClient dur=Math.round(15.4)=15 skips /api/get consistently, then upgrades when dur=20
+    clearLyricsCache()
+    const calledUrls = []
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      calledUrls.push(String(url))
+      if (String(url).includes('/api/get?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            trackName: 'Short Track',
+            artistName: 'Artist',
+            duration: 20,
+            syncedLyrics: '[00:02.00] Exact line'
+          })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ([
+          {
+            trackName: 'Short Track',
+            artistName: 'Artist',
+            duration: 20,
+            syncedLyrics: '[00:02.00] Search line'
+          }
+        ])
+      }
+    }))
+
+    await fetchTrackLyrics({ video_id: 'lyrShort01', title: 'Short Track', artist: 'Artist' }, 15.4)
+    expect(calledUrls.some((u) => u.includes('/api/get?'))).toBe(false)
+    await fetchTrackLyrics({ video_id: 'lyrShort01', title: 'Short Track', artist: 'Artist' }, 20)
+    expect(calledUrls.some((u) => u.includes('/api/get?'))).toBe(true)
+  })
+
+  it('PlayerBar recovers mid-track stall through /api/audio/ in native local proxy mode while isRecoveringStreamRef prevents premature skip', async () => {
+    vi.useFakeTimers()
+    // Ensure upbeat_server_url is NOT configured (Android APK native local proxy mode)
+    localStorage.removeItem('upbeat_server_url')
+    window.Capacitor = { isNativePlatform: () => true }
+    window.UpBeatNative = {
+      getLocalAudioBaseUrl: () => 'http://127.0.0.1:48174/_ub_local'
+    }
+
+    let audioInfoCalls = 0
+    let resolveRecoveryFetch
+    const recoveryPending = new Promise((resolve) => {
+      resolveRecoveryFetch = resolve
+    })
+    const seenAudioInfoUrls = []
+
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const u = String(url)
+      if (u.includes('/api/audio-info/')) {
+        seenAudioInfoUrls.push(u)
+        audioInfoCalls += 1
+        if (audioInfoCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ duration: 240, video_id: 'natStall001' })
+          }
+        }
+        await recoveryPending
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ duration: 240, video_id: 'natStall001' })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({})
+      }
+    }))
+
+    const onNext = vi.fn()
+    const track = { video_id: 'natStall001', title: 'Stall Recovery Song', artist: 'Artist', duration_text: '4:00' }
+
+    const { container } = render(
+      <PlayerBar
+        isDesktop={false}
+        playbackMode="app"
+        currentTrack={track}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const audios = Array.from(container.querySelectorAll('audio'))
+    expect(audios).toHaveLength(2)
+    for (const a of audios) {
+      expect(a.getAttribute('referrerpolicy') || a.referrerPolicy).toBe('no-referrer')
+    }
+
+    const activeAudio = audios.find((a) => a.dataset.vid === 'natStall001')
+    expect(activeAudio).toBeTruthy()
+    expect(activeAudio.src).toContain('http://127.0.0.1:48174/_ub_local/api/audio/natStall001')
+
+    // Simulate playback advancing to 45s, then stalling
+    Object.defineProperty(activeAudio, 'duration', { value: 240, configurable: true })
+    Object.defineProperty(activeAudio, 'currentTime', { value: 45, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+
+    // Advance 6.5s so midTrackStall triggers recoverStreamAtCurrentTime
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6500)
+    })
+    expect(audioInfoCalls).toBe(2)
+    expect(seenAudioInfoUrls[1]).toMatch(/^http:\/\/127\.0\.0\.1:48174\/_ub_local\/api\/audio-info\/natStall001\?.*retry=1/)
+
+    // While recovery fetch is in flight past 12s (and even 20s), isRecoveringStreamRef prevents premature skip
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(14000)
+    })
+    expect(onNext).not.toHaveBeenCalled()
+
+    // Recovery finishes with retry=1 URL -> refreshes lastCurChangeTimeRef and reloads audio
+    resolveRecoveryFetch()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(activeAudio.src).toContain('http://127.0.0.1:48174/_ub_local/api/audio/natStall001')
+    expect(activeAudio.src).toContain('retry=1')
+    expect(onNext).not.toHaveBeenCalled()
+
+    // Reloaded stream gets a full native 22s window before skipping (still not skipped at 15s)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000)
+    })
+    expect(onNext).not.toHaveBeenCalled()
+
+    // If stream truly stays stuck past 22s threshold after recovery finishes, it advances
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000)
+    })
+    expect(onNext).toHaveBeenCalledTimes(1)
+
+    delete window.Capacitor
+    delete window.UpBeatNative
   })
 })

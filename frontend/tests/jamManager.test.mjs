@@ -527,3 +527,90 @@ test('resyncNow triggers immediate host sync or guest JAM_PING + JAM_RESYNC_REQU
     resetStorage()
   }
 })
+
+test('JamSessionManager guards JAM_PLAY_STATE seq ordering, cancels stale 120ms play confirmation, and filters RTT spikes', async () => {
+  resetStorage()
+  const MockPeer = createMockPeerClass()
+  const hostPosted = []
+  const host = new JamSessionManager({
+    autoInit: false,
+    PeerClass: MockPeer,
+    fetchImpl: async (url, init = {}) => {
+      if (init.method === 'POST' && init.body) {
+        hostPosted.push(JSON.parse(init.body))
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
+  })
+
+  const guestSyncs = []
+  const guest = new JamSessionManager({
+    autoInit: false,
+    PeerClass: MockPeer,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })
+  })
+  guest.setHandlers({ onRemoteSync: (pkt, offset) => guestSyncs.push({ pkt, offset }) })
+
+  try {
+    // 1. JAM_PLAY_STATE rejects lower out-of-order seq numbers
+    await guest.updateState({ active: true, isHost: false, role: 'guest', roomCode: 'JAM-SEQ1', status: 'CONNECTED' })
+    guest.handleIncomingPacket({
+      type: 'JAM_SYNC',
+      _fromRole: 'host',
+      _senderInstanceId: 'inst_host',
+      seq: 10,
+      hostTimestamp: Date.now(),
+      isPlaying: false,
+      currentTime: 25,
+      track: { video_id: 'seqVid00001', title: 'Seq Song', artist: 'Artist' }
+    })
+    assert.equal(guestSyncs.length, 1)
+
+    guest.handleIncomingPacket({
+      type: 'JAM_PLAY_STATE',
+      _fromRole: 'host',
+      _senderInstanceId: 'inst_host',
+      seq: 7,
+      hostTimestamp: Date.now() + 1000,
+      isPlaying: true,
+      currentTime: 10,
+      track: { video_id: 'seqVid00001', title: 'Seq Song', artist: 'Artist' }
+    })
+    assert.equal(guestSyncs.length, 1, 'lower seq JAM_PLAY_STATE dropped cleanly')
+
+    // 2. Rapid broadcastPlayState(true) followed by broadcastPlayState(false) cancels stale 120ms play confirmation
+    await host.createJam(null, 'open_party')
+    hostPosted.length = 0
+    host.broadcastPlayState(true, 10, { video_id: 'seqVid00001', title: 'Seq Song' })
+    host.broadcastPlayState(false, 10, { video_id: 'seqVid00001', title: 'Seq Song' })
+    await new Promise((r) => setTimeout(r, 180))
+    const playStates = hostPosted.filter((p) => p?.type === 'JAM_PLAY_STATE')
+    assert.equal(playStates[playStates.length - 1]?.isPlaying, false, 'final confirmed play state must remain paused')
+
+    // 3. JAM_PONG rejects high-RTT outlier spikes and uses lowest-RTT median offset
+    const origNow = Date.now
+    let fakeNow = 1_000_000
+    Date.now = () => fakeNow
+    try {
+      const selfId = guest.getSelfParticipantId()
+      // Two clean fast samples (~20ms RTT, +50ms offset)
+      fakeNow = 100020
+      guest.handleIncomingPacket({ type: 'JAM_PONG', _fromRole: 'host', targetId: selfId, t1: 100000, t2: 100060, t3: 100060 })
+      fakeNow = 100220
+      guest.handleIncomingPacket({ type: 'JAM_PONG', _fromRole: 'host', targetId: selfId, t1: 100200, t2: 100262, t3: 100262 })
+      const offsetBeforeSpike = guest.state.clockOffsetMs
+      assert.ok(Math.abs(offsetBeforeSpike - 51) <= 2)
+
+      // Inject 1800ms RTT spike with +900ms asymmetric skew -> must be rejected cleanly
+      fakeNow = 102200
+      guest.handleIncomingPacket({ type: 'JAM_PONG', _fromRole: 'host', targetId: selfId, t1: 100400, t2: 102200, t3: 102200 })
+      assert.equal(guest.state.clockOffsetMs, offsetBeforeSpike)
+    } finally {
+      Date.now = origNow
+    }
+  } finally {
+    host.destroy()
+    guest.destroy()
+    resetStorage()
+  }
+})

@@ -63,7 +63,7 @@ def _get_app_version() -> str:
                 return str(ver)
     except Exception:
         pass
-    return "8.0.0"
+    return "1.0.1"
 
 
 _APP_VERSION = _get_app_version()

@@ -45,6 +45,7 @@ const EXPECTED_BARREL_EXPORTS = [
   'getAudioSource',
   'getCachedAudioSource',
   'getInitialDiscoveryBlocks',
+  'getNativeLocalAudioBase',
   'getRotationCursor',
   'getStoredApiKey',
   'getStoredServerUrl',
@@ -267,8 +268,15 @@ test('resolveStandaloneAudio uses VISIONOS with visitorData, refreshes on LOGIN_
                   }
                 }
               }
-              if (url.includes('https://gv.test/visionos140.m4a') && opts.method === 'HEAD') {
-                return { status: 200, headers: {}, data: '' }
+              if (url.includes('https://gv.test/visionos140.m4a') && opts.method === 'GET') {
+                if (opts.headers?.Range === 'bytes=0-0') {
+                  return {
+                    status: 206,
+                    headers: { 'content-range': 'bytes 0-0/2500000' },
+                    data: ''
+                  }
+                }
+                return { status: 206, headers: {}, data: '' }
               }
               return { status: 404, headers: {}, data: '' }
             }
@@ -286,9 +294,13 @@ test('resolveStandaloneAudio uses VISIONOS with visitorData, refreshes on LOGIN_
     assert.equal(playerReqs[0].headers.Origin, 'https://www.youtube.com')
     assert.match(playerReqs[0].headers['User-Agent'], /Macintosh/)
     assert.match(playerReqs[1].headers['X-Goog-Visitor-Id'], /^CgtVisitorToken000/)
-    const headReq = capCalls.find((c) => c.method === 'HEAD')
-    assert.ok(headReq)
-    assert.match(headReq.headers['User-Agent'], /Macintosh/)
+    const probeReqs = capCalls.filter((c) => String(c.url).includes('https://gv.test/visionos140.m4a'))
+    assert.equal(probeReqs.length, 3)
+    assert.equal(probeReqs[0].method, 'GET')
+    assert.equal(probeReqs[0].headers.Range, 'bytes=0-0')
+    assert.match(probeReqs[0].headers['User-Agent'], /Macintosh/)
+    assert.ok(probeReqs.some((c) => c.headers.Range === 'bytes=1048576-1048576'))
+    assert.ok(probeReqs.some((c) => c.headers.Range === 'bytes=2498976-2499999'))
   } finally {
     invalidateCachedAudioSource(vid)
     resetStorage()
@@ -377,6 +389,148 @@ test('resolveStandaloneAudio falls back to JioSaavn m4a and getAudioSource dedup
     invalidateCachedAudioSource(vid)
     invalidateCachedAudioSource(dedupeVid)
     globalThis.fetch = prevFetch
+    resetStorage()
+  }
+})
+
+test('getAudioSource routes via UpBeatNative.getLocalAudioBaseUrl while hasBackend() remains false and invalidation clears cache', async () => {
+  resetStorage()
+  const vid = 'natProxy001'
+  const prevFetch = globalThis.fetch
+  const requestedUrls = []
+
+  globalThis.fetch = async (url) => {
+    requestedUrls.push(String(url))
+    return new Response(
+      JSON.stringify({ duration: 185, video_id: vid }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    )
+  }
+
+  try {
+    await withWindowStub(async () => {
+      globalThis.window.Capacitor = { isNativePlatform: () => true }
+      globalThis.window.UpBeatNative = {
+        getLocalAudioBaseUrl: () => '  http://127.0.0.1:48174/_ub_local/  '
+      }
+
+      assert.equal(barrel.hasBackend(), false)
+      assert.equal(barrel.getNativeLocalAudioBase(), 'http://127.0.0.1:48174/_ub_local')
+
+      const entry = await getAudioSource(vid, {
+        title: 'Local Proxy Song',
+        artist: 'Proxy Artist',
+        duration_text: '3:05'
+      })
+
+      assert.equal(barrel.hasBackend(), false)
+      assert.equal(requestedUrls.length, 1)
+      assert.match(requestedUrls[0], /^http:\/\/127\.0\.0\.1:48174\/_ub_local\/api\/audio-info\/natProxy001\?/)
+      assert.match(entry?.url || '', /^http:\/\/127\.0\.0\.1:48174\/_ub_local\/api\/audio\/natProxy001\?/)
+      assert.equal(entry?.duration, 185)
+      assert.equal(getCachedAudioSource(vid)?.url, entry?.url)
+
+      invalidateCachedAudioSource(vid)
+      assert.equal(getCachedAudioSource(vid), null)
+    })
+  } finally {
+    invalidateCachedAudioSource(vid)
+    globalThis.fetch = prevFetch
+    resetStorage()
+  }
+})
+
+test('probeStreamUrlNative rejects 1MB-throttled streams (403 on bytes=1048576-1048576) and falls back to ANDROID_VR', async () => {
+  const capCalls = []
+  const vid = 'zThrottle01'
+
+  try {
+    await withWindowStub(async () => {
+      globalThis.window.Capacitor = {
+        isNativePlatform: () => true,
+        Plugins: {
+          CapacitorHttp: {
+            request: async (opts) => {
+              capCalls.push(opts)
+              const url = String(opts.url)
+              if (url.includes('/youtubei/v1/visitor_id')) {
+                return { status: 200, headers: {}, data: { responseContext: { visitorData: 'CgtVisitorThrottle1' } } }
+              }
+              if (url.includes('/youtubei/v1/player')) {
+                const body = typeof opts.data === 'string' ? JSON.parse(opts.data) : opts.data
+                const clientName = body?.context?.client?.clientName
+                if (clientName === 'VISIONOS') {
+                  return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                      playabilityStatus: { status: 'OK' },
+                      videoDetails: { lengthSeconds: '210', title: 'Throttle Song', author: 'Artist' },
+                      streamingData: {
+                        adaptiveFormats: [
+                          {
+                            itag: 140,
+                            mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                            bitrate: 128000,
+                            url: 'https://gv.test/throttled140.m4a?expire=9999999999'
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+                if (clientName === 'ANDROID_VR') {
+                  return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                      playabilityStatus: { status: 'OK' },
+                      videoDetails: { lengthSeconds: '210', title: 'Throttle Song', author: 'Artist' },
+                      streamingData: {
+                        adaptiveFormats: [
+                          {
+                            itag: 140,
+                            mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                            bitrate: 128000,
+                            url: 'https://gv.test/vrHealthy140.m4a?expire=9999999999'
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+              if (url.includes('https://gv.test/throttled140.m4a')) {
+                if (opts.headers?.Range === 'bytes=0-0') {
+                  return { status: 206, headers: { 'content-range': 'bytes 0-0/3500000' }, data: '' }
+                }
+                if (opts.headers?.Range === 'bytes=1048576-1048576') {
+                  return { status: 403, headers: {}, data: '' }
+                }
+                return { status: 206, headers: {}, data: '' }
+              }
+              if (url.includes('https://gv.test/vrHealthy140.m4a')) {
+                if (opts.headers?.Range === 'bytes=0-0') {
+                  return { status: 206, headers: { 'content-range': 'bytes 0-0/3500000' }, data: '' }
+                }
+                return { status: 206, headers: {}, data: '' }
+              }
+              return { status: 404, headers: {}, data: '' }
+            }
+          }
+        }
+      }
+
+      const res = await resolveStandaloneAudio(vid, { title: 'Throttle Song', artist: 'Artist' }, { bypassCache: true })
+      assert.equal(res?.url, 'https://gv.test/vrHealthy140.m4a?expire=9999999999')
+    })
+
+    const playerClients = capCalls
+      .filter((c) => c.url.includes('/youtubei/v1/player'))
+      .map((c) => (typeof c.data === 'string' ? JSON.parse(c.data) : c.data)?.context?.client?.clientName)
+    assert.deepEqual(playerClients, ['VISIONOS', 'ANDROID_VR'])
+  } finally {
+    invalidateCachedAudioSource(vid)
     resetStorage()
   }
 })

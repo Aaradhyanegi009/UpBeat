@@ -13,6 +13,7 @@ export {
   hasBackend,
   openExternalUrl,
   getApiBase,
+  getNativeLocalAudioBase,
   apiUrl,
   callInnertube,
   isConfigured

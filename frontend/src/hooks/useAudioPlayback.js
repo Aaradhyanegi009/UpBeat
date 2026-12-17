@@ -525,8 +525,9 @@ export function useAudioPlayback({
     showNotify('Playback queue cleared', 'info')
   }, [setQueue, showNotify])
 
-  const handleToggleShuffle = useCallback(() => {
-    const nextState = !isShuffleRef.current
+  const handleToggleShuffle = useCallback((forcedState) => {
+    const nextState = typeof forcedState === 'boolean' ? forcedState : !isShuffleRef.current
+    if (typeof forcedState === 'boolean' && nextState === isShuffleRef.current) return
     isShuffleRef.current = nextState
     setIsShuffle(nextState)
 
@@ -657,46 +658,42 @@ export function useAudioPlayback({
       resolvedDurText = resolvedData.duration_text
     }
 
+    const applyResolvedTrack = (entry) => {
+      const isMatch =
+        entry.video_id && track.video_id
+          ? entry.video_id === track.video_id || Boolean(resolvedData.replace_video_id && entry.video_id === resolvedData.video_id)
+          : (!entry.video_id && entry.title === track.title && entry.artist === track.artist) ||
+            Boolean(entry.video_id && !track.video_id && (entry.video_id === resolvedData.video_id || (entry.title === track.title && entry.artist === track.artist)))
+      if (!isMatch) return entry
+      const finalDur = resolvedDurText || (badDurs.has(entry.duration_text) ? '' : entry.duration_text)
+      const newVid =
+        !entry.video_id || resolvedData.replace_video_id
+          ? (resolvedData.video_id || entry.video_id)
+          : entry.video_id
+      if (entry.video_id === newVid && entry.duration_text === finalDur && (entry.thumbnail || !resolvedData.thumbnail)) {
+        return entry
+      }
+      return {
+        ...entry,
+        video_id: newVid,
+        fallback_ids: resolvedData.fallback_ids?.length ? resolvedData.fallback_ids : entry.fallback_ids,
+        thumbnail: resolvedData.thumbnail || entry.thumbnail,
+        duration_text: finalDur
+      }
+    }
+
     setPlaylist((prev) => {
       if (!prev || !prev.tracks) return prev
       let changed = false
       const nextTracks = prev.tracks.map((t) => {
-        const isMatch =
-          (t.video_id && t.video_id === (resolvedData.video_id || track.video_id)) ||
-          (t.title === track.title && t.artist === track.artist)
-        if (!isMatch) return t
-        const finalDur = resolvedDurText || (badDurs.has(t.duration_text) ? '' : t.duration_text)
-        const newVid = resolvedData.video_id || t.video_id
-        if (t.video_id === newVid && t.duration_text === finalDur && t.thumbnail) return t
-        changed = true
-        return {
-          ...t,
-          video_id: newVid,
-          fallback_ids: resolvedData.fallback_ids?.length ? resolvedData.fallback_ids : t.fallback_ids,
-          thumbnail: resolvedData.thumbnail || t.thumbnail,
-          duration_text: finalDur
-        }
+        const next = applyResolvedTrack(t)
+        if (next !== t) changed = true
+        return next
       })
       return changed ? { ...prev, tracks: nextTracks } : prev
     })
 
-    setCurrentTrack((cur) => {
-      if (!cur) return cur
-      const isMatch =
-        (cur.video_id && cur.video_id === (resolvedData.video_id || track.video_id)) ||
-        (cur.title === track.title && cur.artist === track.artist)
-      if (!isMatch) return cur
-      const finalDur = resolvedDurText || (badDurs.has(cur.duration_text) ? '' : cur.duration_text)
-      const newVid = resolvedData.video_id || cur.video_id
-      if (cur.video_id === newVid && cur.duration_text === finalDur && cur.thumbnail) return cur
-      return {
-        ...cur,
-        video_id: newVid,
-        fallback_ids: resolvedData.fallback_ids?.length ? resolvedData.fallback_ids : cur.fallback_ids,
-        thumbnail: resolvedData.thumbnail || cur.thumbnail,
-        duration_text: finalDur
-      }
-    })
+    setCurrentTrack((cur) => (cur ? applyResolvedTrack(cur) : cur))
   }, [setPlaylist])
 
   const upNext = useMemo(() => {

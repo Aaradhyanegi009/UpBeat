@@ -65,6 +65,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -261,16 +263,21 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     // Standalone Native MediaPlayer for 100% Phone-Free Car Playback
     private MediaPlayer mStandalonePlayer = null;
     private volatile boolean mUsingStandalonePlayer = false;
+    private volatile long mLastStandaloneStartTime = 0L;
     private volatile int mPlaybackGeneration = 0;
     private volatile int mLastRetriedPlaybackGen = 0;
     private volatile CarTrack mCurrentCarTrack = null;
     private final Object mPlaybackRetryLock = new Object();
+    private volatile boolean mResumeOnFocusGain = false;
     private AudioManager mAudioManager = null;
     private AudioFocusRequest mAudioFocusRequest = null;
 
-    private final Object mVisitorDataLock = new Object();
-    private volatile String mCachedVisitorData = "";
-    private volatile long mCachedVisitorDataTimestamp = 0L;
+    private static final Object sVisitorDataLock = new Object();
+    private static volatile String sCachedVisitorData = "";
+    private static volatile long sCachedVisitorDataTimestamp = 0L;
+    private static volatile File sAppFilesDir = null;
+    private static volatile File sAppCacheDir = null;
+    private static final ExecutorService sProbeExecutor = Executors.newFixedThreadPool(4);
 
     private static class StreamCacheEntry {
         final String url;
@@ -280,16 +287,35 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         final long timestamp;
         final boolean isLocal;
         public final String userAgent;
+        final long contentLength;
+        final long expiresAtMs;
 
         StreamCacheEntry(String url, long durationSec) {
-            this(url, url, "", durationSec, false, YT_ANDROID_UA);
+            this(url, url, "", durationSec, false, YT_ANDROID_UA, -1L, computeExpiresAtMs(url));
         }
 
         StreamCacheEntry(String url, String audioCacheUrl, String resolvedVideoId, long durationSec, boolean isLocal) {
-            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, YT_ANDROID_UA);
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, YT_ANDROID_UA, -1L, computeExpiresAtMs(url));
         }
 
         StreamCacheEntry(String url, String audioCacheUrl, String resolvedVideoId, long durationSec, boolean isLocal, String userAgent) {
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, -1L, computeExpiresAtMs(url));
+        }
+
+        StreamCacheEntry(String url, String audioCacheUrl, String resolvedVideoId, long durationSec, boolean isLocal, String userAgent, long contentLength) {
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, contentLength, computeExpiresAtMs(url));
+        }
+
+        StreamCacheEntry(
+            String url,
+            String audioCacheUrl,
+            String resolvedVideoId,
+            long durationSec,
+            boolean isLocal,
+            String userAgent,
+            long contentLength,
+            long expiresAtMs
+        ) {
             this.url = url;
             this.audioCacheUrl = audioCacheUrl != null ? audioCacheUrl : "";
             this.resolvedVideoId = resolvedVideoId != null ? resolvedVideoId : "";
@@ -297,10 +323,103 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             this.timestamp = System.currentTimeMillis();
             this.isLocal = isLocal;
             this.userAgent = (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent.trim() : YT_ANDROID_UA;
+            this.contentLength = contentLength;
+            this.expiresAtMs = expiresAtMs;
+        }
+
+        boolean isExpired() {
+            return expiresAtMs > 0L && System.currentTimeMillis() >= expiresAtMs;
+        }
+
+        private static long computeExpiresAtMs(String urlStr) {
+            long now = System.currentTimeMillis();
+            long defaultExpiry = now + 20 * 60 * 1000L;
+            if (urlStr == null || urlStr.trim().isEmpty()) {
+                return defaultExpiry;
+            }
+            try {
+                Uri uri = Uri.parse(urlStr.trim());
+                String expParam = uri.getQueryParameter("expire");
+                if (expParam != null && !expParam.trim().isEmpty()) {
+                    long expireSec = Long.parseLong(expParam.trim());
+                    if (expireSec > 0L) {
+                        return Math.min(defaultExpiry, expireSec * 1000L - 60000L);
+                    }
+                }
+            } catch (Exception ignored) {}
+            return defaultExpiry;
         }
     }
 
-    private final Map<String, StreamCacheEntry> mStreamCache = new ConcurrentHashMap<>();
+    private static final Map<String, StreamCacheEntry> sStreamCache = new ConcurrentHashMap<>();
+    private static final UpBeatLocalAudioServer.StreamBridge sStreamBridge = new UpBeatLocalAudioServer.StreamBridge() {
+        @Override
+        public UpBeatLocalAudioServer.ResolvedStream resolveStream(
+            String videoId,
+            String title,
+            String artist,
+            long expectedDurationSec,
+            boolean bypassCache
+        ) {
+            String durText = expectedDurationSec > 0L
+                ? String.format(Locale.US, "%d:%02d", expectedDurationSec / 60L, expectedDurationSec % 60L)
+                : "";
+            CarTrack track = new CarTrack(
+                (title != null && !title.trim().isEmpty()) ? title.trim() : "Unknown Track",
+                (artist != null && !artist.trim().isEmpty()) ? artist.trim() : "UpBeat",
+                videoId != null ? videoId.trim() : "",
+                durText,
+                ""
+            );
+            StreamCacheEntry entry = resolveStreamEntryStatic(track, bypassCache);
+            if (entry == null) {
+                return null;
+            }
+            File localFile = null;
+            if (entry.isLocal && entry.url != null && !entry.url.isEmpty()) {
+                String path = entry.url.startsWith("file://") ? Uri.parse(entry.url).getPath() : entry.url;
+                if (path != null && !path.isEmpty()) {
+                    localFile = new File(path);
+                }
+            }
+            return new UpBeatLocalAudioServer.ResolvedStream(
+                entry.url,
+                entry.userAgent,
+                entry.resolvedVideoId,
+                "audio/mp4",
+                entry.durationSec,
+                entry.contentLength,
+                entry.expiresAtMs,
+                entry.isLocal,
+                localFile
+            );
+        }
+
+        @Override
+        public void invalidateStream(String videoId) {
+            if (videoId == null) return;
+            String clean = videoId.trim();
+            if (!clean.isEmpty()) {
+                sStreamCache.remove(clean);
+            }
+        }
+    };
+
+    public static String ensureLocalAudioProxyStarted(Context appContext) {
+        if (appContext != null) {
+            Context ctx = appContext.getApplicationContext();
+            if (ctx == null) ctx = appContext;
+            try {
+                File filesDir = ctx.getFilesDir();
+                if (filesDir != null) sAppFilesDir = filesDir;
+            } catch (Exception ignored) {}
+            try {
+                File cacheDir = ctx.getCacheDir();
+                if (cacheDir != null) sAppCacheDir = cacheDir;
+            } catch (Exception ignored) {}
+        }
+        return UpBeatLocalAudioServer.getInstance().startIfNeeded(sStreamBridge);
+    }
     private final Set<String> mActiveAudioDownloads = ConcurrentHashMap.newKeySet();
     private final Object mAudioCacheLock = new Object();
     private final ExecutorService mNetworkExecutor = Executors.newFixedThreadPool(3);
@@ -356,6 +475,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     public void onCreate() {
         super.onCreate();
         sInstance = this;
+        ensureLocalAudioProxyStarted(getApplicationContext());
         mAudioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         createNotificationChannel();
 
@@ -843,6 +963,53 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     // Native Standalone Audio Engine (Works with Phone App Closed / Locked)
     // =========================================================================
 
+    private final AudioManager.OnAudioFocusChangeListener mAudioFocusChangeListener = focusChange -> {
+        if (!mUsingStandalonePlayer) {
+            return;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            handleStandaloneAudioFocusChange(focusChange);
+        } else {
+            mMainHandler.post(() -> handleStandaloneAudioFocusChange(focusChange));
+        }
+    };
+
+    private void handleStandaloneAudioFocusChange(int focusChange) {
+        if (!mUsingStandalonePlayer) {
+            return;
+        }
+        switch (focusChange) {
+            case AudioManager.AUDIOFOCUS_LOSS:
+                mResumeOnFocusGain = false;
+                pauseStandaloneOrApp();
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                mResumeOnFocusGain = isCurrentlyPlaying;
+                pauseStandaloneOrApp();
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                if (mStandalonePlayer != null) {
+                    try {
+                        mStandalonePlayer.setVolume(0.25f, 0.25f);
+                    } catch (Exception ignored) {}
+                }
+                break;
+            case AudioManager.AUDIOFOCUS_GAIN:
+                if (mStandalonePlayer != null) {
+                    try {
+                        mStandalonePlayer.setVolume(1.0f, 1.0f);
+                    } catch (Exception ignored) {}
+                }
+                if (mResumeOnFocusGain) {
+                    mResumeOnFocusGain = false;
+                    resumeStandaloneOrApp();
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
     private boolean requestAudioFocus() {
         if (mAudioManager == null) return true;
         try {
@@ -855,22 +1022,14 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                     mAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                         .setAudioAttributes(attrs)
                         .setAcceptsDelayedFocusGain(true)
-                        .setOnAudioFocusChangeListener(focusChange -> {
-                            if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-                                pauseStandaloneOrApp();
-                            }
-                        })
+                        .setOnAudioFocusChangeListener(mAudioFocusChangeListener)
                         .build();
                 }
                 int res = mAudioManager.requestAudioFocus(mAudioFocusRequest);
                 return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
             } else {
                 int res = mAudioManager.requestAudioFocus(
-                    focusChange -> {
-                        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-                            pauseStandaloneOrApp();
-                        }
-                    },
+                    mAudioFocusChangeListener,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN
                 );
@@ -879,6 +1038,20 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         } catch (Exception e) {
             return true;
         }
+    }
+
+    private void abandonAudioFocus() {
+        mResumeOnFocusGain = false;
+        if (mAudioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (mAudioFocusRequest != null) {
+                    mAudioManager.abandonAudioFocusRequest(mAudioFocusRequest);
+                }
+            } else {
+                mAudioManager.abandonAudioFocus(mAudioFocusChangeListener);
+            }
+        } catch (Exception ignored) {}
     }
 
     private void playQueueAtIndex(List<CarTrack> sourceList, int startIndex) {
@@ -1179,7 +1352,8 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     private void handleStandalonePlaybackFailure(final int gen) {
         if (gen != mPlaybackGeneration) return;
         if (currentVideoId != null && !currentVideoId.isEmpty()) {
-            mStreamCache.remove(currentVideoId);
+            sStreamCache.remove(currentVideoId);
+            UpBeatLocalAudioServer.getInstance().evictTrackWindows(currentVideoId);
         }
         int errCount = mConsecutivePlaybackErrors.incrementAndGet();
         int queueSize;
@@ -1248,6 +1422,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         final int gen = ++mPlaybackGeneration;
         mCurrentCarTrack = track;
         mUsingStandalonePlayer = true;
+        mLastStandaloneStartTime = SystemClock.elapsedRealtime();
         isCurrentlyPlaying = true;
         lastUserActionTime = SystemClock.elapsedRealtime();
         lastUserActionWasPause = false;
@@ -1335,6 +1510,11 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                     return;
                 }
                 mp.setDataSource(localPath);
+            } else if (isValidVideoId(trackVideoId)) {
+                putStreamCacheEntry(trackVideoId, entry);
+                String localBase = ensureLocalAudioProxyStarted(getApplicationContext());
+                String proxyUrl = localBase + "/api/audio/" + trackVideoId;
+                mp.setDataSource(getApplicationContext(), Uri.parse(proxyUrl));
             } else {
                 Map<String, String> headers = new HashMap<>();
                 String effectiveUa = (entry.userAgent != null && !entry.userAgent.trim().isEmpty())
@@ -1375,12 +1555,8 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                 mMainHandler.removeCallbacks(mProgressTicker);
                 mMainHandler.postDelayed(mProgressTicker, 1000);
 
-                if (isValidVideoId(trackVideoId)) {
-                    if (!isLocalFile) {
-                        cacheStreamAudioAsync(trackVideoId, entry);
-                    } else {
-                        touchCachedAudioFile(trackVideoId);
-                    }
+                if (isLocalFile && isValidVideoId(trackVideoId)) {
+                    touchCachedAudioFile(trackVideoId);
                 }
             });
 
@@ -1455,20 +1631,25 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             ? trackVideoId.trim()
             : (failedEntry != null && isValidVideoId(failedEntry.resolvedVideoId) ? failedEntry.resolvedVideoId : "");
         if (!vidForCache.isEmpty()) {
-            mStreamCache.remove(vidForCache);
+            sStreamCache.remove(vidForCache);
+            UpBeatLocalAudioServer.getInstance().evictTrackWindows(vidForCache);
         }
         if (failedEntry != null && !failedEntry.resolvedVideoId.isEmpty()) {
-            mStreamCache.remove(failedEntry.resolvedVideoId);
+            sStreamCache.remove(failedEntry.resolvedVideoId);
+            UpBeatLocalAudioServer.getInstance().evictTrackWindows(failedEntry.resolvedVideoId);
         }
         if (currentVideoId != null && !currentVideoId.isEmpty()) {
-            mStreamCache.remove(currentVideoId);
+            sStreamCache.remove(currentVideoId);
+            UpBeatLocalAudioServer.getInstance().evictTrackWindows(currentVideoId);
         }
 
         final CarTrack retryTrack = (track != null)
             ? track
             : new CarTrack(currentTitle, currentArtist, vidForCache);
         if (retryTrack.videoId != null && !retryTrack.videoId.trim().isEmpty()) {
-            mStreamCache.remove(retryTrack.videoId.trim());
+            String trimmedRetryVid = retryTrack.videoId.trim();
+            sStreamCache.remove(trimmedRetryVid);
+            UpBeatLocalAudioServer.getInstance().evictTrackWindows(trimmedRetryVid);
         }
 
         try {
@@ -1527,9 +1708,11 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             } catch (Exception ignored) {}
             mStandalonePlayer = null;
         }
+        abandonAudioFocus();
     }
 
     private void resumeStandaloneOrApp() {
+        mResumeOnFocusGain = false;
         mConsecutivePlaybackErrors.set(0);
         isCurrentlyPlaying = true;
         lastUserActionTime = SystemClock.elapsedRealtime();
@@ -1585,7 +1768,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
 
         updatePlaybackState(PlaybackStateCompat.STATE_PAUSED, currentPositionMs, false);
         notifyNotification();
-        if (MainActivity.sInstance != null) {
+        if (MainActivity.sInstance != null && !mUsingStandalonePlayer) {
             MainActivity.sInstance.dispatchCarAction("pause", "");
         }
     }
@@ -1620,23 +1803,23 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     // Native YouTube InnerTube Stream Resolver & Search (Zero WebView Needed)
     // =========================================================================
 
-    private void putStreamCacheEntry(String vid, StreamCacheEntry entry) {
+    private static void putStreamCacheEntry(String vid, StreamCacheEntry entry) {
         if (vid == null || entry == null) return;
-        if (mStreamCache.size() >= MAX_STREAM_CACHE_SIZE) {
+        if (sStreamCache.size() >= MAX_STREAM_CACHE_SIZE) {
             long now = System.currentTimeMillis();
-            for (Map.Entry<String, StreamCacheEntry> e : new ArrayList<>(mStreamCache.entrySet())) {
-                if ((now - e.getValue().timestamp) >= 20 * 60 * 1000L) {
-                    mStreamCache.remove(e.getKey());
+            for (Map.Entry<String, StreamCacheEntry> e : new ArrayList<>(sStreamCache.entrySet())) {
+                if (e.getValue().isExpired() || (now - e.getValue().timestamp) >= 20 * 60 * 1000L) {
+                    sStreamCache.remove(e.getKey());
                 }
             }
-            if (mStreamCache.size() >= MAX_STREAM_CACHE_SIZE) {
-                mStreamCache.clear();
+            if (sStreamCache.size() >= MAX_STREAM_CACHE_SIZE) {
+                sStreamCache.clear();
             }
         }
-        mStreamCache.put(vid, entry);
+        sStreamCache.put(vid, entry);
     }
 
-    private String getDeviceCountryCode() {
+    private static String getDeviceCountryCode() {
         try {
             String country = java.util.Locale.getDefault().getCountry();
             if (country != null && country.length() == 2) {
@@ -1683,26 +1866,47 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         }
     }
 
+    @Nullable
+    private static File getServiceAudioCacheDirStatic() {
+        return sAppCacheDir != null ? new File(sAppCacheDir, CAR_AUDIO_CACHE_DIR) : null;
+    }
+
     private File getServiceAudioCacheDir() {
-        return new File(getCacheDir(), CAR_AUDIO_CACHE_DIR);
+        File cacheDir = sAppCacheDir != null ? sAppCacheDir : getCacheDir();
+        if (cacheDir != null && sAppCacheDir == null) {
+            sAppCacheDir = cacheDir;
+        }
+        return new File(cacheDir, CAR_AUDIO_CACHE_DIR);
     }
 
     @Nullable
-    private File findCachedAudioFile(String videoId) {
+    private static File findCachedAudioFileStatic(String videoId) {
         if (!isValidVideoId(videoId)) return null;
         String fileName = videoId + ".m4a";
         File[] candidateDirs = new File[] {
-            new File(getFilesDir(), APP_OFFLINE_AUDIO_DIR),
-            new File(getCacheDir(), APP_OFFLINE_AUDIO_DIR),
-            getServiceAudioCacheDir()
+            sAppFilesDir != null ? new File(sAppFilesDir, APP_OFFLINE_AUDIO_DIR) : null,
+            sAppCacheDir != null ? new File(sAppCacheDir, APP_OFFLINE_AUDIO_DIR) : null,
+            getServiceAudioCacheDirStatic()
         };
         for (File dir : candidateDirs) {
+            if (dir == null) continue;
             File candidate = new File(dir, fileName);
             if (candidate.exists() && candidate.isFile() && candidate.length() >= MIN_CACHED_AUDIO_BYTES) {
                 return candidate;
             }
         }
         return null;
+    }
+
+    @Nullable
+    private File findCachedAudioFile(String videoId) {
+        if (sAppFilesDir == null) {
+            try { sAppFilesDir = getFilesDir(); } catch (Exception ignored) {}
+        }
+        if (sAppCacheDir == null) {
+            try { sAppCacheDir = getCacheDir(); } catch (Exception ignored) {}
+        }
+        return findCachedAudioFileStatic(videoId);
     }
 
     private void touchCachedAudioFile(String videoId) {
@@ -1914,16 +2118,19 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     }
 
     @Nullable
-    private StreamCacheEntry buildLocalCachedEntry(String videoId, String durationText) {
+    private static StreamCacheEntry buildLocalCachedEntryStatic(String videoId, String durationText) {
         if (!isValidVideoId(videoId)) return null;
-        File localCached = findCachedAudioFile(videoId);
+        File localCached = findCachedAudioFileStatic(videoId);
         if (localCached == null) return null;
         return new StreamCacheEntry(
             Uri.fromFile(localCached).toString(),
             "",
             videoId,
             parseDurationTextSeconds(durationText),
-            true
+            true,
+            YT_ANDROID_UA,
+            localCached.length(),
+            0L
         );
     }
 
@@ -1932,23 +2139,33 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     }
 
     private StreamCacheEntry resolveStreamEntryNative(CarTrack track, boolean bypassCache) {
+        if (sAppFilesDir == null) {
+            try { sAppFilesDir = getFilesDir(); } catch (Exception ignored) {}
+        }
+        if (sAppCacheDir == null) {
+            try { sAppCacheDir = getCacheDir(); } catch (Exception ignored) {}
+        }
+        return resolveStreamEntryStatic(track, bypassCache);
+    }
+
+    private static StreamCacheEntry resolveStreamEntryStatic(CarTrack track, boolean bypassCache) {
         if (track == null) return null;
         String vid = track.videoId != null ? track.videoId.trim() : "";
 
         // 1. Offline / local cached .m4a check first for instant dead-zone playback
         if (!bypassCache) {
-            StreamCacheEntry localHit = buildLocalCachedEntry(vid, track.durationText);
+            StreamCacheEntry localHit = buildLocalCachedEntryStatic(vid, track.durationText);
             if (localHit != null) {
                 return localHit;
             }
         }
 
         if (!isValidVideoId(vid)) {
-            List<CarTrack> found = searchYouTubeMusicTracksNative(track.title + " " + track.artist, 2);
+            List<CarTrack> found = searchYouTubeMusicTracksStatic(track.title + " " + track.artist, 2);
             if (!found.isEmpty()) {
                 vid = found.get(0).videoId;
                 if (!bypassCache) {
-                    StreamCacheEntry foundLocalHit = buildLocalCachedEntry(vid, track.durationText);
+                    StreamCacheEntry foundLocalHit = buildLocalCachedEntryStatic(vid, track.durationText);
                     if (foundLocalHit != null) {
                         return foundLocalHit;
                     }
@@ -1958,34 +2175,39 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
 
         if (vid != null && !vid.isEmpty()) {
             if (bypassCache) {
-                mStreamCache.remove(vid);
+                sStreamCache.remove(vid);
             } else {
-                StreamCacheEntry cached = mStreamCache.get(vid);
-                if (cached != null && (System.currentTimeMillis() - cached.timestamp) < 20 * 60 * 1000L) {
+                StreamCacheEntry cached = sStreamCache.get(vid);
+                if (cached != null && !cached.isExpired() && (System.currentTimeMillis() - cached.timestamp) < 20 * 60 * 1000L) {
                     return cached;
+                }
+                if (cached != null) {
+                    sStreamCache.remove(vid);
                 }
             }
 
-            StreamCacheEntry resolved = fetchPlayerStreamNative(vid, bypassCache);
+            StreamCacheEntry resolved = fetchPlayerStreamStatic(vid, bypassCache);
             if (resolved != null) {
                 putStreamCacheEntry(vid, resolved);
                 return resolved;
             }
 
             // Fallback: search official audio track on YouTube Music
-            List<CarTrack> altTracks = searchYouTubeMusicTracksNative(track.title + " " + track.artist + " audio", 3);
-            for (CarTrack alt : altTracks) {
-                if (!alt.videoId.equals(vid)) {
-                    if (!bypassCache) {
-                        StreamCacheEntry altLocalHit = buildLocalCachedEntry(alt.videoId, alt.durationText);
-                        if (altLocalHit != null) {
-                            return altLocalHit;
+            if (track.title != null && !track.title.trim().isEmpty() && !"Unknown Track".equalsIgnoreCase(track.title.trim())) {
+                List<CarTrack> altTracks = searchYouTubeMusicTracksStatic(track.title + " " + track.artist + " audio", 3);
+                for (CarTrack alt : altTracks) {
+                    if (!alt.videoId.equals(vid)) {
+                        if (!bypassCache) {
+                            StreamCacheEntry altLocalHit = buildLocalCachedEntryStatic(alt.videoId, alt.durationText);
+                            if (altLocalHit != null) {
+                                return altLocalHit;
+                            }
                         }
-                    }
-                    StreamCacheEntry altResolved = fetchPlayerStreamNative(alt.videoId, bypassCache);
-                    if (altResolved != null) {
-                        putStreamCacheEntry(vid, altResolved);
-                        return altResolved;
+                        StreamCacheEntry altResolved = fetchPlayerStreamStatic(alt.videoId, bypassCache);
+                        if (altResolved != null) {
+                            putStreamCacheEntry(vid, altResolved);
+                            return altResolved;
+                        }
                     }
                 }
             }
@@ -1995,7 +2217,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         String saavnQuery = buildCleanTrackSearchQuery(track);
         if (!saavnQuery.isEmpty()) {
             long expectedDurationSec = parseDurationTextSeconds(track.durationText);
-            StreamCacheEntry saavnEntry = fetchJioSaavnStreamNative(saavnQuery, expectedDurationSec);
+            StreamCacheEntry saavnEntry = fetchJioSaavnStreamStatic(saavnQuery, expectedDurationSec);
             if (saavnEntry != null) {
                 if (isValidVideoId(vid)) {
                     saavnEntry = new StreamCacheEntry(
@@ -2004,7 +2226,9 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                         vid,
                         saavnEntry.durationSec,
                         false,
-                        saavnEntry.userAgent
+                        saavnEntry.userAgent,
+                        saavnEntry.contentLength,
+                        saavnEntry.expiresAtMs
                     );
                     putStreamCacheEntry(vid, saavnEntry);
                 }
@@ -2014,34 +2238,34 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return null;
     }
 
-    private String fetchVisitorDataNative(boolean forceRefresh) {
+    private static String fetchVisitorDataStatic(boolean forceRefresh) {
         long now = System.currentTimeMillis();
-        if (!forceRefresh && !mCachedVisitorData.isEmpty() && (now - mCachedVisitorDataTimestamp) < VISITOR_DATA_TTL_MS) {
-            return mCachedVisitorData;
+        if (!forceRefresh && !sCachedVisitorData.isEmpty() && (now - sCachedVisitorDataTimestamp) < VISITOR_DATA_TTL_MS) {
+            return sCachedVisitorData;
         }
-        synchronized (mVisitorDataLock) {
+        synchronized (sVisitorDataLock) {
             now = System.currentTimeMillis();
-            if (!forceRefresh && !mCachedVisitorData.isEmpty() && (now - mCachedVisitorDataTimestamp) < VISITOR_DATA_TTL_MS) {
-                return mCachedVisitorData;
+            if (!forceRefresh && !sCachedVisitorData.isEmpty() && (now - sCachedVisitorDataTimestamp) < VISITOR_DATA_TTL_MS) {
+                return sCachedVisitorData;
             }
             if (forceRefresh) {
-                mCachedVisitorData = "";
-                mCachedVisitorDataTimestamp = 0L;
+                sCachedVisitorData = "";
+                sCachedVisitorDataTimestamp = 0L;
             }
             String visitorData = fetchVisitorDataFromEndpoint();
             if (visitorData.isEmpty()) {
                 visitorData = fetchVisitorDataFromSwJs();
             }
             if (!visitorData.isEmpty()) {
-                mCachedVisitorData = visitorData;
-                mCachedVisitorDataTimestamp = System.currentTimeMillis();
+                sCachedVisitorData = visitorData;
+                sCachedVisitorDataTimestamp = System.currentTimeMillis();
                 return visitorData;
             }
             return "";
         }
     }
 
-    private String fetchVisitorDataFromEndpoint() {
+    private static String fetchVisitorDataFromEndpoint() {
         HttpURLConnection conn = null;
         try {
             URL url = new URL("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false");
@@ -2094,7 +2318,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return "";
     }
 
-    private String fetchVisitorDataFromSwJs() {
+    private static String fetchVisitorDataFromSwJs() {
         HttpURLConnection conn = null;
         try {
             URL url = new URL("https://www.youtube.com/sw.js_data");
@@ -2147,19 +2371,41 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         }
     }
 
-    private StreamCacheEntry fetchPlayerStreamNative(String videoId, boolean bypassCache) {
+    private static StreamCacheEntry fetchPlayerStreamStatic(String videoId, boolean bypassCache) {
         if (videoId == null || videoId.trim().isEmpty()) return null;
         String cleanVid = videoId.trim();
 
         // 1. VISIONOS client (highest success without poToken/cipher challenges)
         try {
             boolean visitorForced = bypassCache;
-            String visitorData = fetchVisitorDataNative(visitorForced);
+            String visitorData = fetchVisitorDataStatic(visitorForced);
             StreamCacheEntry visionEntry = tryVisionOsStream(cleanVid, visitorData, !visitorForced);
             if (visionEntry != null) return visionEntry;
         } catch (Exception ignored) {}
 
-        // 2. ANDROID client fallback
+        // 2. ANDROID_VR client fallback
+        try {
+            JSONObject androidVrClient = new JSONObject();
+            androidVrClient.put("clientName", "ANDROID_VR");
+            androidVrClient.put("clientVersion", "1.60.19");
+            androidVrClient.put("osName", "Android");
+            androidVrClient.put("osVersion", "14");
+            androidVrClient.put("androidSdkVersion", 34);
+            androidVrClient.put("hl", "en");
+            androidVrClient.put("gl", getDeviceCountryCode());
+
+            Map<String, String> androidVrHeaders = new HashMap<>();
+            androidVrHeaders.put("Content-Type", "application/json");
+            androidVrHeaders.put("User-Agent", YT_ANDROID_UA);
+
+            PlayerResponseResult androidVrRes = fetchPlayerResponseForClient(cleanVid, androidVrClient, androidVrHeaders);
+            if (androidVrRes.data != null) {
+                StreamCacheEntry entry = selectAndProbeStreamFromPlayerData(cleanVid, androidVrRes.data, YT_ANDROID_UA);
+                if (entry != null) return entry;
+            }
+        } catch (Exception ignored) {}
+
+        // 3. ANDROID client fallback
         try {
             JSONObject androidClient = new JSONObject();
             androidClient.put("clientName", "ANDROID");
@@ -2181,7 +2427,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             }
         } catch (Exception ignored) {}
 
-        // 3. IOS client fallback
+        // 4. IOS client fallback
         try {
             JSONObject iosClient = new JSONObject();
             iosClient.put("clientName", "IOS");
@@ -2208,7 +2454,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     }
 
     @Nullable
-    private StreamCacheEntry tryVisionOsStream(String videoId, String visitorData, boolean allowVisitorRefreshRetry) throws Exception {
+    private static StreamCacheEntry tryVisionOsStream(String videoId, String visitorData, boolean allowVisitorRefreshRetry) throws Exception {
         JSONObject visionClient = buildVisionOsPlayerClientJson();
         Map<String, String> visionHeaders = buildVisionOsHeaders(visitorData);
         PlayerResponseResult res = fetchPlayerResponseForClient(videoId, visionClient, visionHeaders);
@@ -2217,7 +2463,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             if (entry != null) return entry;
         }
         if (res.loginRequired && allowVisitorRefreshRetry) {
-            String refreshedVisitorData = fetchVisitorDataNative(true);
+            String refreshedVisitorData = fetchVisitorDataStatic(true);
             if (!refreshedVisitorData.isEmpty()) {
                 PlayerResponseResult retryRes = fetchPlayerResponseForClient(
                     videoId,
@@ -2232,7 +2478,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return null;
     }
 
-    private JSONObject buildVisionOsPlayerClientJson() throws Exception {
+    private static JSONObject buildVisionOsPlayerClientJson() throws Exception {
         JSONObject client = new JSONObject();
         client.put("clientName", "VISIONOS");
         client.put("clientVersion", "1.02");
@@ -2246,7 +2492,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return client;
     }
 
-    private Map<String, String> buildVisionOsHeaders(String visitorData) {
+    private static Map<String, String> buildVisionOsHeaders(String visitorData) {
         Map<String, String> headers = new HashMap<>();
         headers.put("Content-Type", "application/json");
         headers.put("Origin", "https://www.youtube.com");
@@ -2259,7 +2505,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return headers;
     }
 
-    private PlayerResponseResult fetchPlayerResponseForClient(String videoId, JSONObject client, Map<String, String> headers) {
+    private static PlayerResponseResult fetchPlayerResponseForClient(String videoId, JSONObject client, Map<String, String> headers) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
@@ -2310,7 +2556,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     }
 
     @Nullable
-    private StreamCacheEntry selectAndProbeStreamFromPlayerData(String videoId, JSONObject data, String streamUserAgent) {
+    private static StreamCacheEntry selectAndProbeStreamFromPlayerData(String videoId, JSONObject data, String streamUserAgent) {
         long durationSec = 0;
         JSONObject videoDetails = data.optJSONObject("videoDetails");
         if (videoDetails != null) {
@@ -2391,9 +2637,12 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         ordered.addAll(progOtherNonMp4);
 
         FormatCandidate verifiedPrimary = null;
+        long verifiedContentLength = -1L;
         for (FormatCandidate cand : ordered) {
-            if (probeStreamUrlHead(cand.url, streamUserAgent)) {
+            long probedLen = probeStreamFullRange(cand.url, streamUserAgent);
+            if (probedLen >= 0L) {
                 verifiedPrimary = cand;
+                verifiedContentLength = probedLen;
                 break;
             }
         }
@@ -2404,18 +2653,122 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         String cacheUrl = verifiedPrimary.url;
         if (!verifiedPrimary.isAudioMp4 && !nonHeAacAudio.isEmpty()) {
             FormatCandidate bestAudioCand = nonHeAacAudio.get(0);
-            if (probeStreamUrlHead(bestAudioCand.url, streamUserAgent)) {
+            if (probeStreamFullRange(bestAudioCand.url, streamUserAgent) >= 0L) {
                 cacheUrl = bestAudioCand.url;
             }
         }
 
         long finalDurationSec = durationSec > 0 ? durationSec : verifiedPrimary.approxDurationSec;
-        return new StreamCacheEntry(verifiedPrimary.url, cacheUrl, videoId, finalDurationSec, false, streamUserAgent);
+        return new StreamCacheEntry(
+            verifiedPrimary.url,
+            cacheUrl,
+            videoId,
+            finalDurationSec,
+            false,
+            streamUserAgent,
+            verifiedContentLength
+        );
     }
 
-    private boolean probeStreamUrlHead(String urlStr, String userAgent) {
+    private static long probeStreamFullRange(String urlStr, String userAgent) {
+        if (!isAllowedStreamUrl(urlStr)) return -1L;
+        final String effectiveUa = (userAgent != null && !userAgent.trim().isEmpty())
+            ? userAgent.trim()
+            : YT_ANDROID_UA;
+        HttpURLConnection conn = null;
+        String finalUrl = urlStr;
+        int code = -1;
+        long total = -1L;
+        try {
+            String currentUrl = urlStr;
+            for (int hop = 0; hop <= 3; hop++) {
+                if (!isAllowedStreamUrl(currentUrl)) return -1L;
+                URL url = new URL(currentUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Range", "bytes=0-0");
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(3500);
+                conn.setReadTimeout(3500);
+                conn.setRequestProperty("User-Agent", effectiveUa);
+                code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == 307 || code == 308 || code == HttpURLConnection.HTTP_SEE_OTHER) {
+                    if (hop == 3) {
+                        return -1L;
+                    }
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (location == null || location.trim().isEmpty()) return -1L;
+                    currentUrl = new URL(url, location.trim()).toString();
+                    continue;
+                }
+                finalUrl = currentUrl;
+                break;
+            }
+            if (conn == null || (code != HttpURLConnection.HTTP_OK && code != 206)) {
+                return -1L;
+            }
+            String contentType = conn.getContentType();
+            if (contentType != null) {
+                String ctLower = contentType.toLowerCase(Locale.ROOT);
+                if (ctLower.startsWith("text/") || ctLower.contains("json")) {
+                    return -1L;
+                }
+            }
+            if (code == HttpURLConnection.HTTP_OK) {
+                long len = conn.getContentLengthLong();
+                return len > 0L ? len : 0L;
+            }
+            total = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+        } catch (Exception ignored) {
+            return -1L;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+
+        if (total <= 0L) {
+            return 0L;
+        }
+        if (total <= 2048L) {
+            return total;
+        }
+
+        final String probeUrl = finalUrl;
+        final long tailStart = total - 1024L;
+        final long tailEnd = total - 1L;
+        Future<Boolean> midFuture = null;
+        Future<Boolean> tailFuture = null;
+        try {
+            if (total > 1048576L) {
+                midFuture = sProbeExecutor.submit(() -> probeSingleRange(probeUrl, effectiveUa, "bytes=1048576-1048576"));
+            }
+            tailFuture = sProbeExecutor.submit(() -> probeSingleRange(probeUrl, effectiveUa, "bytes=" + tailStart + "-" + tailEnd));
+
+            if (midFuture != null) {
+                Boolean midOk = midFuture.get(5L, TimeUnit.SECONDS);
+                if (midOk == null || !midOk) {
+                    tailFuture.cancel(true);
+                    return -1L;
+                }
+            }
+            Boolean tailOk = tailFuture.get(5L, TimeUnit.SECONDS);
+            if (tailOk == null || !tailOk) {
+                return -1L;
+            }
+            return total;
+        } catch (Exception ignored) {
+            if (midFuture != null) midFuture.cancel(true);
+            if (tailFuture != null) tailFuture.cancel(true);
+            return -1L;
+        }
+    }
+
+    private static boolean probeSingleRange(String urlStr, String effectiveUa, String rangeValue) {
         if (!isAllowedStreamUrl(urlStr)) return false;
-        String effectiveUa = (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent.trim() : YT_ANDROID_UA;
         HttpURLConnection conn = null;
         try {
             String currentUrl = urlStr;
@@ -2424,7 +2777,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                 URL url = new URL(currentUrl);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
-                conn.setRequestProperty("Range", "bytes=0-0");
+                conn.setRequestProperty("Range", rangeValue);
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(3500);
                 conn.setReadTimeout(3500);
@@ -2442,17 +2795,17 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                     currentUrl = new URL(url, location.trim()).toString();
                     continue;
                 }
-                if (code == HttpURLConnection.HTTP_OK || code == 206) {
-                    String contentType = conn.getContentType();
-                    if (contentType != null) {
-                        String ctLower = contentType.toLowerCase(Locale.ROOT);
-                        if (ctLower.startsWith("text/") || ctLower.contains("json")) {
-                            return false;
-                        }
-                    }
-                    return true;
+                if (code >= 400 || (code != HttpURLConnection.HTTP_OK && code != 206)) {
+                    return false;
                 }
-                return false;
+                String contentType = conn.getContentType();
+                if (contentType != null) {
+                    String ctLower = contentType.toLowerCase(Locale.ROOT);
+                    if (ctLower.startsWith("text/") || ctLower.contains("json")) {
+                        return false;
+                    }
+                }
+                return true;
             }
         } catch (Exception ignored) {
             return false;
@@ -2464,7 +2817,21 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return false;
     }
 
-    private String buildCleanTrackSearchQuery(CarTrack track) {
+    private static long parseContentRangeTotal(String contentRange) {
+        if (contentRange == null) return -1L;
+        int slash = contentRange.lastIndexOf('/');
+        if (slash < 0 || slash + 1 >= contentRange.length()) return -1L;
+        String tail = contentRange.substring(slash + 1).trim();
+        if ("*".equals(tail)) return -1L;
+        try {
+            long val = Long.parseLong(tail);
+            return val > 0L ? val : -1L;
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
+    }
+
+    private static String buildCleanTrackSearchQuery(CarTrack track) {
         if (track == null) return "";
         String rawTitle = track.title != null ? track.title.trim() : "";
         if (rawTitle.isEmpty() || "Unknown Track".equalsIgnoreCase(rawTitle)) {
@@ -2491,7 +2858,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     }
 
     @Nullable
-    private StreamCacheEntry fetchJioSaavnStreamNative(String query, long expectedDurationSec) {
+    private static StreamCacheEntry fetchJioSaavnStreamStatic(String query, long expectedDurationSec) {
         if (query == null || query.trim().isEmpty()) return null;
         String cleanQuery = query.trim();
         HttpURLConnection conn = null;
@@ -2575,9 +2942,10 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
 
                 List<String> orderedUrls = extractOrderedJioSaavnUrls(dlUrls);
                 for (String candUrl : orderedUrls) {
-                    if (probeStreamUrlHead(candUrl, VISIONOS_UA)) {
+                    long probedLen = probeStreamFullRange(candUrl, VISIONOS_UA);
+                    if (probedLen >= 0L) {
                         long finalDur = sDur > 0 ? sDur : expectedDurationSec;
-                        return new StreamCacheEntry(candUrl, candUrl, "", finalDur, false, VISIONOS_UA);
+                        return new StreamCacheEntry(candUrl, candUrl, "", finalDur, false, VISIONOS_UA, probedLen);
                     }
                 }
             }
@@ -2590,7 +2958,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return null;
     }
 
-    private List<String> extractMeaningfulTokens(String lowerText) {
+    private static List<String> extractMeaningfulTokens(String lowerText) {
         List<String> allTokens = new ArrayList<>();
         List<String> longTokens = new ArrayList<>();
         Matcher m = QUERY_TOKEN_PATTERN.matcher(lowerText);
@@ -2618,7 +2986,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             .replace("&apos;", "'");
     }
 
-    private List<String> extractOrderedJioSaavnUrls(JSONArray dlUrls) {
+    private static List<String> extractOrderedJioSaavnUrls(JSONArray dlUrls) {
         List<JSONObject> entries = new ArrayList<>();
         for (int i = 0; i < dlUrls.length(); i++) {
             JSONObject obj = dlUrls.optJSONObject(i);
@@ -2648,6 +3016,10 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     }
 
     private List<CarTrack> searchYouTubeMusicTracksNative(String query, int maxResults) {
+        return searchYouTubeMusicTracksStatic(query, maxResults);
+    }
+
+    private static List<CarTrack> searchYouTubeMusicTracksStatic(String query, int maxResults) {
         List<CarTrack> out = new ArrayList<>();
         if (query == null || query.trim().isEmpty()) return out;
         HttpURLConnection conn = null;
@@ -2693,7 +3065,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return out;
     }
 
-    private void extractMusicRenderersRecursive(Object node, List<CarTrack> out, int maxResults) {
+    private static void extractMusicRenderersRecursive(Object node, List<CarTrack> out, int maxResults) {
         if (node == null || out.size() >= maxResults) return;
         if (node instanceof JSONObject) {
             JSONObject obj = (JSONObject) node;
@@ -2740,7 +3112,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         }
     }
 
-    private String extractRunsText(JSONObject colWrapper) {
+    private static String extractRunsText(JSONObject colWrapper) {
         if (colWrapper == null) return "";
         JSONObject renderer = colWrapper.optJSONObject("musicResponsiveListItemFlexColumnRenderer");
         if (renderer == null) return "";
@@ -2756,7 +3128,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         return sb.toString().trim();
     }
 
-    private String readStreamToString(InputStream is) throws Exception {
+    private static String readStreamToString(InputStream is) throws Exception {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
         int n;
@@ -3767,6 +4139,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                 isCurrentlyPlaying = false;
                 mUsingStandalonePlayer = false;
                 releaseStandalonePlayer();
+                abandonAudioFocus();
                 releaseLocks();
                 updatePlaybackState(PlaybackStateCompat.STATE_STOPPED, 0, false);
                 if (MainActivity.sInstance != null) {
@@ -3820,17 +4193,21 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
      * If the phone WebView starts playing a song, we release the standalone player so they never overlap.
      */
     public synchronized void handlePlaybackUpdate(boolean isPlaying, String title, String artist, String artUrl, long durationSec, long positionSec) {
-        if (isPlaying && mUsingStandalonePlayer) {
-            mUsingStandalonePlayer = false;
-            releaseStandalonePlayer();
-        } else if (!isPlaying && mUsingStandalonePlayer && mStandalonePlayer != null && mStandalonePlayer.isPlaying()) {
-            // Ignore paused telemetry from background WebView while standalone car player is actively playing
-            return;
-        }
-
         String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "UpBeat";
         String cleanArtist = (artist != null && !artist.trim().isEmpty()) ? artist.trim() : "";
         String cleanArt = (artUrl != null) ? artUrl.trim() : "";
+
+        if (isPlaying && mUsingStandalonePlayer) {
+            if ((SystemClock.elapsedRealtime() - mLastStandaloneStartTime) < 800 && !cleanTitle.equals(currentTitle)) {
+                return;
+            }
+            mUsingStandalonePlayer = false;
+            releaseStandalonePlayer();
+            abandonAudioFocus();
+        } else if (!isPlaying && mUsingStandalonePlayer) {
+            // Ignore paused telemetry from background WebView while standalone car mode is active
+            return;
+        }
 
         boolean trackChanged = !cleanTitle.equals(currentTitle)
             || !cleanArtist.equals(currentArtist)

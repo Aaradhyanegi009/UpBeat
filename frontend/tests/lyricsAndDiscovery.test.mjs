@@ -389,6 +389,55 @@ test('fetchTrackLyrics tries /api/get duration-matched lookup first, verifies <=
     // Entry 0 was evicted when 201st entry was inserted (triggers fresh fetch)
     await fetchTrackLyrics({ video_id: 'cacheVid0', title: 'Track 0', artist: 'Artist' }, 180)
     assert.equal(fetchedTitles.length, 1)
+
+    // 4. Cached entry fetched at duration=0 upgrades cleanly once real duration (> 15s) arrives
+    clearLyricsCache()
+    let upgradeCalls = 0
+    globalThis.fetch = async (url) => {
+      const s = String(url)
+      upgradeCalls++
+      if (s.includes('/api/get') && s.includes('duration=214')) {
+        return new Response(
+          JSON.stringify({
+            trackName: 'Upgrade Song',
+            artistName: 'Upgrade Artist',
+            duration: 214,
+            syncedLyrics: '[00:05.00] Exact duration line'
+          }),
+          { status: 200 }
+        )
+      }
+      if (s.includes('/api/search')) {
+        return new Response(
+          JSON.stringify([
+            {
+              trackName: 'Upgrade Song',
+              artistName: 'Upgrade Artist',
+              duration: 180,
+              plainLyrics: 'Fallback plain line'
+            }
+          ]),
+          { status: 200 }
+        )
+      }
+      return new Response('', { status: 404 })
+    }
+    const zeroDur = await fetchTrackLyrics(
+      { video_id: 'upgdVid001', title: 'Upgrade Song', artist: 'Upgrade Artist' },
+      0
+    )
+    assert.equal(zeroDur?.synced, false)
+    const callsAfterZero = upgradeCalls
+    const realDur = await fetchTrackLyrics(
+      { video_id: 'upgdVid001', title: 'Upgrade Song', artist: 'Upgrade Artist' },
+      214
+    )
+    assert.ok(upgradeCalls > callsAfterZero, 'upgrades dur=0 entry once real duration arrives')
+    assert.equal(realDur?.synced, true)
+    assert.equal(realDur?.lines?.[1]?.text, 'Exact duration line')
+    const callsAfterExact = upgradeCalls
+    await fetchTrackLyrics({ video_id: 'upgdVid001', title: 'Upgrade Song', artist: 'Upgrade Artist' }, 214)
+    assert.equal(upgradeCalls, callsAfterExact, 'exact duration result stays cached')
   } finally {
     globalThis.fetch = prevFetch
     clearLyricsCache()

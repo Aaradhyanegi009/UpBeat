@@ -17,16 +17,36 @@ export function useLyrics(track, durationSec = 0) {
   const key = trackKeyOf(track)
   const roundedDuration = Math.round(Number(durationSec) || 0)
   const [state, setState] = useState({ key: '', loading: false, data: null })
+  const lastFetchedRef = useRef({ key: '', dur: 0 })
   useEffect(() => {
     if (!track?.title) {
+      lastFetchedRef.current = { key: '', dur: 0 }
       setState({ key: '', loading: false, data: null })
       return
     }
+    if (
+      lastFetchedRef.current.key === key &&
+      lastFetchedRef.current.dur > 15 &&
+      Math.abs(roundedDuration - lastFetchedRef.current.dur) <= 10
+    ) {
+      return
+    }
     let alive = true
-    setState((s) => ({ key, loading: true, data: s.key === key ? s.data : null }))
+    setState((s) => ({
+      key,
+      loading: !(s.key === key && s.data),
+      data: s.key === key ? s.data : null
+    }))
     fetchTrackLyrics(track, roundedDuration)
-      .then((data) => alive && setState({ key, loading: false, data: data || null }))
-      .catch(() => alive && setState({ key, loading: false, data: null }))
+      .then((data) => {
+        if (!alive) return
+        lastFetchedRef.current = { key, dur: roundedDuration }
+        setState({ key, loading: false, data: data || null })
+      })
+      .catch(() => {
+        if (!alive) return
+        setState((s) => ({ key, loading: false, data: s.key === key ? s.data : null }))
+      })
     return () => {
       alive = false
     }
@@ -45,13 +65,30 @@ export function useLyrics(track, durationSec = 0) {
 
 /** Current playback time when the caller doesn't already have it (desktop right panel). */
 export function usePlaybackClock(enabled = true) {
-  const [t, setT] = useState(0)
+  const [snap, setSnap] = useState(() =>
+    enabled && typeof window !== 'undefined'
+      ? {
+          t: window.UpBeatControls?.getCurrentTime?.() || 0,
+          dur: window.UpBeatControls?.getDuration?.() || 0
+        }
+      : { t: 0, dur: 0 }
+  )
   useEffect(() => {
     if (!enabled) return
-    const id = setInterval(() => setT(window.UpBeatControls?.getCurrentTime?.() || 0), 250)
-    return () => clearInterval(id)
+    const readSnap = () => {
+      const t = window.UpBeatControls?.getCurrentTime?.() || 0
+      const dur = window.UpBeatControls?.getDuration?.() || 0
+      setSnap((prev) => (prev.t === t && prev.dur === dur ? prev : { t, dur }))
+    }
+    readSnap()
+    const id = setInterval(readSnap, 250)
+    window.addEventListener('upbeat-playback-sync', readSnap)
+    return () => {
+      clearInterval(id)
+      window.removeEventListener('upbeat-playback-sync', readSnap)
+    }
   }, [enabled])
-  return t
+  return snap.t
 }
 
 export function seekPlayer(sec) {
@@ -81,8 +118,12 @@ function useFollowActive(containerRef, lineRefs, idx, { paused = false, anchor =
     const el = lineRefs.current[idx]
     if (!box || !el) return
     programmatic.current = true
-    const top = el.offsetTop - box.clientHeight * anchor + el.clientHeight / 2
-    box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    const top = Math.max(0, el.offsetTop - box.clientHeight * anchor + el.clientHeight / 2)
+    if (typeof box.scrollTo === 'function') {
+      box.scrollTo({ top, behavior: 'smooth' })
+    } else {
+      box.scrollTop = top
+    }
     const t = setTimeout(() => (programmatic.current = false), 600)
     return () => clearTimeout(t)
   }, [idx, following, paused, anchor, containerRef, lineRefs])

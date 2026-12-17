@@ -373,6 +373,11 @@ export default function App() {
         if (currentTrackRef.current) handleToggleFavorite(currentTrackRef.current)
         break
       }
+      case 'toggle_shuffle': {
+        const forced = payload === 'on' ? true : payload === 'off' ? false : undefined
+        handleToggleShuffle(forced)
+        break
+      }
       default:
         break
     }
@@ -1120,7 +1125,8 @@ export default function App() {
       }
     } else if (e.code === 'Space' && !typing && tag !== 'button' && tag !== 'a' && !mod) {
       e.preventDefault()
-      handleTogglePlay()
+      if (playbackMode === 'safari') handleSafariControl('play_pause')
+      else handleTogglePlay()
     } else if (!mod && !e.altKey && !typing && tag !== 'button' && tag !== 'a') {
       const k = e.key.toLowerCase()
       if (k === 'm') {
@@ -1128,10 +1134,12 @@ export default function App() {
         window.UpBeatControls?.toggleMute?.()
       } else if (k === 'n') {
         e.preventDefault()
-        handleNext()
+        if (playbackMode === 'safari') handleSafariControl('next')
+        else handleNext()
       } else if (k === 'p') {
         e.preventDefault()
-        handlePrev()
+        if (playbackMode === 'safari') handleSafariControl('prev')
+        else handlePrev()
       } else if (k === 'l') {
         e.preventDefault()
         toggleLoopSong()

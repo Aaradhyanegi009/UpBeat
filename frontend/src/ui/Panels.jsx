@@ -3,6 +3,7 @@ import { X, Heart, Plus, ListMusic, MessageSquareQuote, Users, ArrowUp, ArrowDow
 import { Art, Avatar, IconButton, Collage, Chip, EmptyState } from './primitives'
 import { SongRow, sameTrack } from './AppContext'
 import { LyricsCard, usePlaybackClock } from '../lyrics/Lyrics'
+import { parseDurationText } from '../services/audioResolver'
 
 /* ------------------------------------------------------------------ */
 /* Desktop right panel                                                 */
@@ -34,6 +35,11 @@ export function RightPanel({
   const clock = usePlaybackClock(lyricsTab && Boolean(track))
   const [dragIdx, setDragIdx] = useState(null)
   const [dragOverIdx, setDragOverIdx] = useState(null)
+  const rawLiveDuration = typeof window !== 'undefined' ? Number(window.UpBeatControls?.getDuration?.() || 0) : 0
+  const lyricsDuration =
+    (Number.isFinite(rawLiveDuration) && rawLiveDuration > 0 ? rawLiveDuration : 0) ||
+    parseDurationText(track?.duration_text) ||
+    Math.max(0, Number(track?.duration_sec || track?.duration || 0) || 0)
 
   return (
     <aside aria-label="Now playing" className="relative rounded-[14px] bg-bg overflow-hidden w-[344px] flex flex-col min-h-0">
@@ -107,7 +113,7 @@ export function RightPanel({
               fill
               track={track}
               time={clock}
-              duration={window.UpBeatControls?.getDuration?.() || 0}
+              duration={lyricsDuration}
               color="var(--album)"
               onExpand={onOpenLyrics}
               onShare={onOpenLyrics}

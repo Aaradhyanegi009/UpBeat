@@ -40,6 +40,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         sInstance = this;
+        UpBeatMediaService.ensureLocalAudioProxyStarted(getApplicationContext());
         applyDarkSystemBars();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -260,6 +261,11 @@ public class MainActivity extends BridgeActivity {
     }
 
     public class UpBeatJsBridge {
+        @JavascriptInterface
+        public String getLocalAudioBaseUrl() {
+            return UpBeatMediaService.ensureLocalAudioProxyStarted(MainActivity.this.getApplicationContext());
+        }
+
         @JavascriptInterface
         public void readyForCarActions() {
             mHandler.post(() -> {

@@ -314,26 +314,31 @@ function scoreLyricsCandidate(item, coreTitle, cleanArtist, targetDuration) {
 export async function fetchTrackLyrics(track, durationSec = 0) {
   if (!track || !track.title) return null
 
+  const dur = Math.round(Number(durationSec) || 0)
   const cacheKey = track.video_id || `${track.title}|${track.artist || ''}`
   if (_lyricsCache.has(cacheKey)) {
-    const hit = _lyricsCache.get(cacheKey)
-    _lyricsCache.delete(cacheKey)
-    _lyricsCache.set(cacheKey, hit)
-    return hit
+    const cached = _lyricsCache.get(cacheKey)
+    if (cached && (cached.dur > 15 || !(dur > 15))) {
+      _lyricsCache.delete(cacheKey)
+      _lyricsCache.set(cacheKey, cached)
+      return cached.result
+    }
+  }
+
+  const cacheResult = (result) => {
+    setLyricsCache(cacheKey, { result, dur })
+    return result
   }
 
   const { cleanTitle, coreTitle, cleanArtist } = cleanTrackMetadataForLyrics(track.title, track.artist)
 
   // Try duration-matched exact lookup first when duration > 15s and title + artist exist
   let exactCandidate = null
-  if (durationSec > 15 && coreTitle && cleanArtist) {
+  if (dur > 15 && coreTitle && cleanArtist) {
     exactCandidate = await queryLrclibExact(coreTitle, cleanArtist, durationSec)
     if (exactCandidate?.syncedLyrics) {
       const exactResult = buildLyricsResult(exactCandidate, coreTitle, cleanArtist)
-      if (exactResult) {
-        setLyricsCache(cacheKey, exactResult)
-        return exactResult
-      }
+      if (exactResult) return cacheResult(exactResult)
     }
   }
 
@@ -358,8 +363,7 @@ export async function fetchTrackLyrics(track, durationSec = 0) {
   }
 
   if (!candidates.length) {
-    setLyricsCache(cacheKey, null)
-    return null
+    return cacheResult(null)
   }
 
   // Rank candidates
@@ -374,11 +378,8 @@ export async function fetchTrackLyrics(track, durationSec = 0) {
   }
 
   if (!best || bestScore < 0) {
-    setLyricsCache(cacheKey, null)
-    return null
+    return cacheResult(null)
   }
 
-  const result = buildLyricsResult(best, coreTitle, cleanArtist)
-  setLyricsCache(cacheKey, result)
-  return result
+  return cacheResult(buildLyricsResult(best, coreTitle, cleanArtist))
 }

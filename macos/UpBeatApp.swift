@@ -33,7 +33,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !ver.isEmpty {
             return ver
         }
-        return "8.0.0"
+        return "1.0.1"
     }()
     let githubRepo = "AaradhyaNegi009/UpBeat"
 
@@ -45,6 +45,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     var hasInstalledSpeechTap = false
     var cachedArtworkUrl = ""
     var cachedArtworkImage: NSImage?
+    var latestNowPlayingInfo: [String: Any]?
 
     var statusItem: NSStatusItem!
     var playPauseMenuItem: NSMenuItem!
@@ -147,15 +148,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     }
 
     @objc func togglePlayFromMenu() {
-        webView.evaluateJavaScript("window.UpBeatControls?.togglePlay?.()")
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("window.UpBeatControls?.togglePlay?.()")
+        }
     }
 
     @objc func nextTrackFromMenu() {
-        webView.evaluateJavaScript("window.UpBeatControls?.next?.()")
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("window.UpBeatControls?.next?.()")
+        }
     }
 
     @objc func prevTrackFromMenu() {
-        webView.evaluateJavaScript("window.UpBeatControls?.prev?.()")
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("window.UpBeatControls?.prev?.()")
+        }
     }
 
     @objc func showMainWindow() {
@@ -172,38 +179,51 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
         commandCenter.playCommand.isEnabled = true
         commandCenter.playCommand.addTarget { [weak self] _ in
-            self?.webView.evaluateJavaScript("window.UpBeatControls?.play?.()")
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript("window.UpBeatControls?.play?.()")
+            }
             return .success
         }
 
         commandCenter.pauseCommand.isEnabled = true
         commandCenter.pauseCommand.addTarget { [weak self] _ in
-            self?.webView.evaluateJavaScript("window.UpBeatControls?.pause?.()")
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript("window.UpBeatControls?.pause?.()")
+            }
             return .success
         }
 
         commandCenter.togglePlayPauseCommand.isEnabled = true
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
-            self?.webView.evaluateJavaScript("window.UpBeatControls?.togglePlay?.()")
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript("window.UpBeatControls?.togglePlay?.()")
+            }
             return .success
         }
 
         commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.nextTrackCommand.addTarget { [weak self] _ in
-            self?.webView.evaluateJavaScript("window.UpBeatControls?.next?.()")
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript("window.UpBeatControls?.next?.()")
+            }
             return .success
         }
 
         commandCenter.previousTrackCommand.isEnabled = true
         commandCenter.previousTrackCommand.addTarget { [weak self] _ in
-            self?.webView.evaluateJavaScript("window.UpBeatControls?.prev?.()")
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript("window.UpBeatControls?.prev?.()")
+            }
             return .success
         }
 
         commandCenter.changePlaybackPositionCommand.isEnabled = true
         commandCenter.changePlaybackPositionCommand.addTarget { [weak self] event in
             if let pos = event as? MPChangePlaybackPositionCommandEvent {
-                self?.webView.evaluateJavaScript("window.UpBeatControls?.seekTo?.(\(pos.positionTime))")
+                let positionTime = pos.positionTime
+                DispatchQueue.main.async { [weak self] in
+                    self?.webView?.evaluateJavaScript("window.UpBeatControls?.seekTo?.(\(positionTime))")
+                }
                 return .success
             }
             return .commandFailed
@@ -225,19 +245,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     }
 
     private func isAllowedArtworkHost(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        let host = (url.host ?? "").lowercased()
-        if scheme == "http" && (host == "127.0.0.1" || host == "localhost") {
-            return true
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
         }
-        guard scheme == "https" else { return false }
-        let allowedHosts: Set<String> = [
-            "i.ytimg.com",
-            "i1.ytimg.com",
-            "yt3.ggpht.com",
-            "lh3.googleusercontent.com"
+        if scheme == "http" {
+            return (host == "127.0.0.1" || host == "localhost") && url.user == nil && url.password == nil
+        }
+        guard scheme == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443 else {
+            return false
+        }
+        let allowedDomains = [
+            "ytimg.com",
+            "googleusercontent.com",
+            "ggpht.com",
+            "saavncdn.com",
+            "sndcdn.com",
+            "wp.com"
         ]
-        return allowedHosts.contains(host)
+        return allowedDomains.contains { domain in
+            host == domain || host.hasSuffix("." + domain)
+        }
     }
 
     func updateNowPlayingInfo(title: String, artist: String, thumbnailUrl: String, duration: Double, currentTime: Double, isPlaying: Bool) {
@@ -247,37 +279,53 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         info[MPMediaItemPropertyAlbumTitle] = "UpBeat"
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
         }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, currentTime)
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
 
-        if !thumbnailUrl.isEmpty, thumbnailUrl == cachedArtworkUrl, let img = cachedArtworkImage {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-        } else if !thumbnailUrl.isEmpty,
-                  thumbnailUrl != cachedArtworkUrl,
-                  let artURL = URL(string: thumbnailUrl),
-                  isAllowedArtworkHost(artURL) {
+        if thumbnailUrl.isEmpty {
+            cachedArtworkUrl = ""
+            cachedArtworkImage = nil
+        } else if thumbnailUrl == cachedArtworkUrl {
+            if let img = cachedArtworkImage {
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            }
+        } else if let artURL = URL(string: thumbnailUrl), isAllowedArtworkHost(artURL) {
             cachedArtworkUrl = thumbnailUrl
             cachedArtworkImage = nil
             var artReq = URLRequest(url: artURL)
             artReq.timeoutInterval = 4.0
             URLSession.shared.dataTask(with: artReq) { [weak self] data, response, _ in
-                guard let self = self,
-                      let http = response as? HTTPURLResponse,
+                guard let self = self else { return }
+                guard let http = response as? HTTPURLResponse,
                       http.statusCode == 200,
                       let d = data,
-                      let img = NSImage(data: d) else { return }
+                      let img = NSImage(data: d) else {
+                    DispatchQueue.main.async {
+                        if self.cachedArtworkUrl == thumbnailUrl {
+                            self.cachedArtworkUrl = ""
+                        }
+                    }
+                    return
+                }
                 DispatchQueue.main.async {
                     guard self.cachedArtworkUrl == thumbnailUrl else { return }
                     self.cachedArtworkImage = img
-                    var currentInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
+                    var currentInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? self.latestNowPlayingInfo ?? info
                     currentInfo[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                    self.latestNowPlayingInfo = currentInfo
                     MPNowPlayingInfoCenter.default().nowPlayingInfo = currentInfo
                 }
             }.resume()
+        } else {
+            cachedArtworkUrl = ""
+            cachedArtworkImage = nil
         }
 
+        self.latestNowPlayingInfo = info
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -313,8 +361,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         let title = (body["title"] as? String) ?? "UpBeat"
         let artist = (body["artist"] as? String) ?? ""
         let thumbnail = (body["thumbnail"] as? String) ?? ""
-        let duration = (body["duration"] as? Double) ?? 0
-        let currentTime = (body["currentTime"] as? Double) ?? 0
+        let duration = (body["duration"] as? NSNumber)?.doubleValue ?? 0
+        let currentTime = (body["currentTime"] as? NSNumber)?.doubleValue ?? 0
 
         self.isPlayingAudio = isPlaying
         self.currentTrackTitle = title
@@ -638,12 +686,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         }
     }
 
+    private func isLegacyPreReset(_ parts: [Int]) -> Bool {
+        let major = parts.count > 0 ? parts[0] : 0
+        let minor = parts.count > 1 ? parts[1] : 0
+        let patch = parts.count > 2 ? parts[2] : 0
+        return major >= 5 && (major <= 7 || (major == 8 && minor == 0 && patch == 0))
+    }
+
+    private func parseVersionParts(_ ver: String) -> [Int] {
+        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) ? String(trimmed.dropFirst()) : trimmed
+        return stripped.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+    }
+
     private func isNewerVersion(remote: String, current: String) -> Bool {
-        let cleanRemote = remote.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-        let cleanCurrent = current.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-        let rParts = cleanRemote.split(separator: ".").compactMap { Int($0.prefix(while: { $0.isNumber })) }
-        let cParts = cleanCurrent.split(separator: ".").compactMap { Int($0.prefix(while: { $0.isNumber })) }
-        let maxLen = max(rParts.count, cParts.count)
+        if remote.isEmpty || current.isEmpty || remote == current { return false }
+        if current == "builtin" { return true }
+
+        let rParts = parseVersionParts(remote)
+        let cParts = parseVersionParts(current)
+        let newIsLegacy = isLegacyPreReset(rParts)
+        let curIsLegacy = isLegacyPreReset(cParts)
+
+        if !newIsLegacy && curIsLegacy { return true }
+        if newIsLegacy && !curIsLegacy { return false }
+
+        let maxLen = max(rParts.count, cParts.count, 3)
         for i in 0..<maxLen {
             let r = i < rParts.count ? rParts[i] : 0
             let c = i < cParts.count ? cParts[i] : 0

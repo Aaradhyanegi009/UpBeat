@@ -1,7 +1,7 @@
 /**
  * Audio stream resolution across Mac backend proxy, VISIONOS/visitorData Innertube, and JioSaavn fallback.
  */
-import { apiUrl, callInnertube, hasBackend, isNativeApp, nativeHttpRequest } from "./platformConfig.js"
+import { apiUrl, callInnertube, getApiBase, getNativeLocalAudioBase, hasBackend, isNativeApp, nativeHttpRequest } from "./platformConfig.js"
 import { parseYtmSongs, ytmSearchRaw } from "./innertubeClient.js"
 
 /** Parse "m:ss", "h:mm:ss", or numeric seconds into whole seconds. */
@@ -39,6 +39,16 @@ const VISIONOS_PLAYER_CLIENT = {
   userAgent: VISIONOS_UA,
   osName: 'visionOS',
   osVersion: '26.5.23O471',
+  hl: 'en',
+  gl: 'US'
+}
+
+const ANDROID_VR_PLAYER_CLIENT = {
+  clientName: 'ANDROID_VR',
+  clientVersion: '1.60.19',
+  osName: 'Android',
+  osVersion: '14',
+  androidSdkVersion: 34,
   hl: 'en',
   gl: 'US'
 }
@@ -206,11 +216,51 @@ async function probeStreamUrlNative(url, ua) {
   if (!hasNativeCapHttp) return true
   try {
     const res = await nativeHttpRequest(url, {
-      method: 'HEAD',
-      headers: { 'User-Agent': ua },
-      timeoutMs: 4000
+      method: 'GET',
+      headers: { 'User-Agent': ua, Range: 'bytes=0-0' },
+      timeoutMs: 3500,
+      responseType: 'text'
     })
-    return res.status === 200 || res.status === 206
+    if (res.status !== 200 && res.status !== 206) return false
+
+    const contentRange = res.headers?.get?.('content-range') || ''
+    const totalMatch = String(contentRange).match(/(\d+)$/)
+    const total = totalMatch ? Number(totalMatch[1]) : 0
+
+    if (res.status === 206 && total > 2048) {
+      const ranges = []
+      if (total > 1048576) {
+        ranges.push('bytes=1048576-1048576')
+      }
+      ranges.push(`bytes=${Math.max(0, total - 1024)}-${total - 1}`)
+
+      const probeAll = Promise.all(
+        ranges.map((range) =>
+          nativeHttpRequest(url, {
+            method: 'GET',
+            headers: { 'User-Agent': ua, Range: range },
+            timeoutMs: 4000,
+            responseType: 'text'
+          })
+            .then((r) => r.status === 200 || r.status === 206)
+            .catch(() => false)
+        )
+      )
+      let capTimerId = null
+      try {
+        const results = await Promise.race([
+          probeAll,
+          new Promise((resolve) => {
+            capTimerId = setTimeout(() => resolve(ranges.map(() => false)), 4000)
+          })
+        ])
+        if (!results.every(Boolean)) return false
+      } finally {
+        if (capTimerId) clearTimeout(capTimerId)
+      }
+    }
+
+    return true
   } catch {
     return false
   }
@@ -222,6 +272,7 @@ async function resolveFromPlayerClients(videoId) {
 
   const specs = [
     { name: 'VISIONOS', client: VISIONOS_PLAYER_CLIENT, ua: VISIONOS_UA },
+    { name: 'ANDROID_VR', client: ANDROID_VR_PLAYER_CLIENT, ua: ANDROID_UA },
     { name: 'ANDROID', client: ANDROID_PLAYER_CLIENT, ua: ANDROID_UA },
     { name: 'IOS', client: IOS_PLAYER_CLIENT, ua: IOS_UA }
   ]
@@ -326,13 +377,19 @@ async function resolveJioSaavnFallback(query, expectedDuration = 0, originalVid 
   return null
 }
 
+function getAudioBackendApiBase() {
+  if (hasBackend()) return getApiBase()
+  const nativeBase = getNativeLocalAudioBase()
+  return nativeBase ? `${nativeBase}/api` : ''
+}
+
 /** Returns { url, duration, video_id } for a video id (works in the APK without the Mac). */
 export async function resolveStandaloneAudio(videoId, track = null, options = {}) {
   if (!videoId) return null
   const bypassCache = Boolean(options?.bypassCache)
   if (!bypassCache) {
     const cached = getCachedAudioSource(videoId)
-    if (cached && (!hasBackend() || !String(cached.url || '').includes('/api/audio/'))) {
+    if (cached && (Boolean(getAudioBackendApiBase()) || !String(cached.url || '').includes('/api/audio/'))) {
       return cached
     }
     if (standaloneInFlight.has(videoId)) {
@@ -469,8 +526,9 @@ export async function getAudioSource(videoId, track = null, options = {}) {
   const startEpoch = streamEpoch.get(videoId) || 0
 
   const run = (async () => {
-    // 2. Mac/Edge backend configured:
-    if (hasBackend()) {
+    // 2. Mac/Edge backend or native local audio proxy configured:
+    const audioApiBase = getAudioBackendApiBase()
+    if (audioApiBase) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
       const timer = controller ? setTimeout(() => controller.abort(), 9000) : null
       try {
@@ -483,7 +541,7 @@ export async function getAudioSource(videoId, track = null, options = {}) {
         const qs = qParams.toString() ? `?${qParams.toString()}` : ''
 
         const resp = await fetch(
-          apiUrl(`/audio-info/${videoId}${qs}`),
+          `${audioApiBase}/audio-info/${videoId}${qs}`,
           controller ? { signal: controller.signal } : undefined
         )
         if (resp.ok) {
@@ -493,7 +551,7 @@ export async function getAudioSource(videoId, track = null, options = {}) {
           if (bypassCache) audioQuery.set('retry', '1')
           const audioQs = audioQuery.toString() ? `?${audioQuery.toString()}` : ''
           const entry = {
-            url: apiUrl(`/audio/${videoId}${audioQs}`),
+            url: `${audioApiBase}/audio/${videoId}${audioQs}`,
             duration: Number(info?.duration || 0),
             video_id: resolvedId,
             ts: Date.now()

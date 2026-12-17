@@ -1,11 +1,16 @@
+import concurrent.futures
+import http.cookiejar
 import os
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
+import requests as ext_requests
 from fastapi.testclient import TestClient
 
 import backend.curator as curator
 import backend.main as main_mod
+import backend.routers.offline as offline_mod
 from backend.yt import innertube_client as ic
 from backend.yt import stream_resolver as sr
 
@@ -368,15 +373,20 @@ class TestCuratorAndYt(unittest.TestCase):
 
     def test_probe_stream_full_range_rejects_near_eof_403(self):
         seen_ranges = []
+        mid_done = threading.Event()
 
         def fake_get(url, headers=None, stream=True, timeout=4.0):
             rng = (headers or {}).get("Range", "")
-            seen_ranges.append(rng)
             r = MagicMock()
             if rng == "bytes=4998976-4999999":
+                mid_done.wait(timeout=1.0)
+                seen_ranges.append(rng)
                 r.status_code = 403
                 r.headers = {}
             else:
+                seen_ranges.append(rng)
+                if rng == "bytes=1048576-1048576":
+                    mid_done.set()
                 r.status_code = 206
                 r.headers = {"Content-Range": "bytes 0-0/5000000"}
             return r
@@ -385,16 +395,151 @@ class TestCuratorAndYt(unittest.TestCase):
             verified = ic._probe_stream_full_range("https://gv.test/trunc", ic._VISIONOS_UA, declared_clen=5000000)
 
         self.assertIsNone(verified)
+        self.assertEqual(seen_ranges[0], "bytes=0-0")
         self.assertEqual(
-            seen_ranges,
-            ["bytes=0-0", "bytes=1048576-1048576", "bytes=4998976-4999999"],
+            set(seen_ranges),
+            {"bytes=0-0", "bytes=1048576-1048576", "bytes=4998976-4999999"},
         )
 
     def test_probe_stream_full_range_returns_none_on_exception(self):
-        import requests as ext_requests
-
         with patch.object(ic._SESSION, "get", side_effect=ext_requests.Timeout("timed out")):
             self.assertIsNone(ic._probe_stream_full_range("https://gv.test/down", ic._VISIONOS_UA, declared_clen=5000000))
+
+    def test_thread_local_sessions_isolated_across_threads_and_reused_per_thread(self):
+        for proxy in (ic._SESSION, offline_mod._STREAM_HTTP_SESSION):
+            results = {}
+            barrier = threading.Barrier(2)
+
+            def worker(idx: int):
+                first = proxy._session()
+                second = proxy._session()
+                barrier.wait(timeout=5.0)
+                results[idx] = (first, second)
+
+            t1 = threading.Thread(target=worker, args=(1,))
+            t2 = threading.Thread(target=worker, args=(2,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            self.assertEqual(set(results.keys()), {1, 2})
+            s1_a, s1_b = results[1]
+            s2_a, s2_b = results[2]
+            self.assertIsInstance(s1_a, ext_requests.Session)
+            self.assertIsInstance(s2_a, ext_requests.Session)
+            self.assertIs(s1_a, s1_b)
+            self.assertIs(s2_a, s2_b)
+            self.assertIsNot(s1_a, s2_a)
+            self.assertIsNot(s1_a.cookies, s2_a.cookies)
+
+        stream_sess = offline_mod._STREAM_HTTP_SESSION._session()
+        self.assertIn("https://", stream_sess.adapters)
+        self.assertIn("http://", stream_sess.adapters)
+        self.assertIsInstance(stream_sess.cookies._policy, http.cookiejar.DefaultCookiePolicy)
+        self.assertEqual(stream_sess.cookies._policy.allowed_domains(), ())
+
+    def test_probe_stream_full_range_cancels_pending_and_returns_none_on_timeout(self):
+        r0 = MagicMock()
+        r0.status_code = 206
+        r0.headers = {"Content-Range": "bytes 0-0/5000000"}
+
+        pending_futures = [concurrent.futures.Future(), concurrent.futures.Future()]
+        with patch.object(ic._SESSION, "get", return_value=r0), patch.object(
+            ic._PROBE_POOL, "submit", side_effect=pending_futures
+        ), patch.object(
+            concurrent.futures,
+            "as_completed",
+            side_effect=concurrent.futures.TimeoutError("probe timed out"),
+        ):
+            out = ic._probe_stream_full_range("https://gv.test/slow", ic._VISIONOS_UA, declared_clen=5000000)
+
+        self.assertIsNone(out)
+        self.assertTrue(all(f.cancelled() for f in pending_futures))
+
+        err_fut = concurrent.futures.Future()
+        err_fut.set_exception(concurrent.futures.TimeoutError("worker timeout"))
+        idle_fut = concurrent.futures.Future()
+        with patch.object(ic._SESSION, "get", return_value=r0), patch.object(
+            ic._PROBE_POOL, "submit", side_effect=[err_fut, idle_fut]
+        ):
+            out_worker_err = ic._probe_stream_full_range(
+                "https://gv.test/slow-worker", ic._VISIONOS_UA, declared_clen=5000000
+            )
+
+        self.assertIsNone(out_worker_err)
+        self.assertTrue(idle_fut.cancelled())
+
+    def test_probe_stream_full_range_early_false_cancels_pending_without_blocking(self):
+        r0 = MagicMock()
+        r0.status_code = 206
+        r0.headers = {"Content-Range": "bytes 0-0/5000000"}
+
+        fast_false = concurrent.futures.Future()
+        fast_false.set_result(False)
+        still_pending = concurrent.futures.Future()
+        with patch.object(ic._SESSION, "get", return_value=r0), patch.object(
+            ic._PROBE_POOL, "submit", side_effect=[still_pending, fast_false]
+        ):
+            out = ic._probe_stream_full_range("https://gv.test/early-false", ic._VISIONOS_UA, declared_clen=5000000)
+
+        self.assertIsNone(out)
+        self.assertTrue(still_pending.cancelled())
+
+        slow_gate = threading.Event()
+
+        def fake_get(url, headers=None, stream=True, timeout=4.0):
+            rng = (headers or {}).get("Range", "")
+            r = MagicMock()
+            if rng == "bytes=0-0":
+                r.status_code = 206
+                r.headers = {"Content-Range": "bytes 0-0/5000000"}
+                return r
+            if rng == "bytes=1048576-1048576":
+                slow_gate.wait(timeout=3.0)
+                r.status_code = 206
+                r.headers = {"Content-Range": "bytes 1048576-1048576/5000000"}
+                return r
+            r.status_code = 403
+            r.headers = {}
+            return r
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            with patch.object(ic, "_PROBE_POOL", pool), patch.object(ic._SESSION, "get", side_effect=fake_get):
+                try:
+                    t0 = time.monotonic()
+                    out_fast = ic._probe_stream_full_range(
+                        "https://gv.test/slow-mid", ic._VISIONOS_UA, declared_clen=5000000
+                    )
+                    elapsed = time.monotonic() - t0
+                finally:
+                    slow_gate.set()
+
+        self.assertIsNone(out_fast)
+        self.assertLess(elapsed, 1.0)
+
+    def test_get_materialize_lock_lru_eviction_and_locked_retention(self):
+        with offline_mod._MATERIALIZE_LOCKS_GUARD:
+            saved = list(offline_mod._MATERIALIZE_LOCKS.items())
+            offline_mod._MATERIALIZE_LOCKS.clear()
+        try:
+            locks = {f"v{i}": offline_mod._get_materialize_lock(f"v{i}") for i in range(256)}
+            self.assertIs(offline_mod._get_materialize_lock("v0"), locks["v0"])
+            locks["v1"].acquire()
+            try:
+                lk_new = offline_mod._get_materialize_lock("v256")
+                self.assertIsNotNone(lk_new)
+                self.assertEqual(len(offline_mod._MATERIALIZE_LOCKS), 256)
+                self.assertIn("v0", offline_mod._MATERIALIZE_LOCKS)
+                self.assertIn("v1", offline_mod._MATERIALIZE_LOCKS)
+                self.assertNotIn("v2", offline_mod._MATERIALIZE_LOCKS)
+                self.assertIn("v256", offline_mod._MATERIALIZE_LOCKS)
+            finally:
+                locks["v1"].release()
+        finally:
+            with offline_mod._MATERIALIZE_LOCKS_GUARD:
+                offline_mod._MATERIALIZE_LOCKS.clear()
+                offline_mod._MATERIALIZE_LOCKS.update(saved)
 
 
 if __name__ == "__main__":

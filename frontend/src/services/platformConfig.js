@@ -76,6 +76,21 @@ export function getApiBase() {
   return '/api'
 }
 
+/** Base URL of the native local loopback audio proxy when no external server URL is configured. */
+export function getNativeLocalAudioBase() {
+  try {
+    if (
+      isNativeApp() &&
+      !getStoredServerUrl() &&
+      typeof window !== 'undefined' &&
+      typeof window.UpBeatNative?.getLocalAudioBaseUrl === 'function'
+    ) {
+      return String(window.UpBeatNative.getLocalAudioBaseUrl() || '').trim().replace(/\/+$/, '')
+    }
+  } catch {}
+  return ''
+}
+
 export function apiUrl(path) {
   return `${getApiBase()}${path.startsWith('/') ? path : `/${path}`}`
 }

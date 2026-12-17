@@ -27,6 +27,7 @@ export class RoomController {
     this.mgr.stateSeq = 0
     this.mgr.lastAppliedSeq = 0
     this.mgr.lastPlayStateTimestamp = 0
+    this.mgr.clockSamples = []
 
     const hostParticipant = this.mgr.buildSelfParticipant(true)
 
@@ -101,6 +102,7 @@ export class RoomController {
     this.mgr.stateSeq = 0
     this.mgr.lastAppliedSeq = 0
     this.mgr.lastPlayStateTimestamp = 0
+    this.mgr.clockSamples = []
 
     const selfParticipant = this.mgr.buildSelfParticipant(false)
 
@@ -309,6 +311,10 @@ export class RoomController {
       this.mgr.clearTimer(this.mgr.hostDisconnectTimer)
       this.mgr.hostDisconnectTimer = null
     }
+    if (this.mgr.playStateConfirmTimer) {
+      this.mgr.clearTimer(this.mgr.playStateConfirmTimer)
+      this.mgr.playStateConfirmTimer = null
+    }
   }
 
   broadcastFromHost(packet, options = { useCloud: true }, excludeClientId = null) {
@@ -384,6 +390,10 @@ export class RoomController {
     const cleanTime = Number(currentTime) || 0
 
     if (this.mgr.state.role === 'host') {
+      if (this.mgr.playStateConfirmTimer) {
+        this.mgr.clearTimer(this.mgr.playStateConfirmTimer)
+        this.mgr.playStateConfirmTimer = null
+      }
       const nowTs = Date.now()
       this.mgr.lastPlayStateTimestamp = nowTs
       const snap = this.mgr.eventHandlers.getHostPlaybackSnapshot
@@ -404,7 +414,8 @@ export class RoomController {
 
       // Immediate 0ms dispatch + 120ms confirmation double-tap so no guest ever misses Pause/Play
       this.mgr.broadcastFromHost(buildPacket(), { useCloud: true })
-      this.mgr.scheduleTimer(() => {
+      this.mgr.playStateConfirmTimer = this.mgr.scheduleTimer(() => {
+        this.mgr.playStateConfirmTimer = null
         if (this.mgr.state.active && this.mgr.state.role === 'host') {
           this.mgr.broadcastFromHost(buildPacket(), { useCloud: true })
         }
@@ -604,14 +615,34 @@ export class RoomController {
         ) {
           this.mgr.lastHostPacketAt = Date.now()
           const t4 = Date.now()
-          const rtt = Math.max(2, t4 - data.t1 - (data.t3 - data.t2))
-          const offset = Math.round((data.t2 - data.t1 + (data.t3 - t4)) / 2)
+          const { t1, t2, t3 } = data
+          if (!Number.isFinite(t1) || !Number.isFinite(t2) || !Number.isFinite(t3) || t4 < t1) {
+            break
+          }
+          const rtt = Math.max(2, t4 - t1 - Math.max(0, t3 - t2))
+          const offset = Math.round(((t2 - t1) + (t3 - t4)) / 2)
+          if (this.mgr.clockSamples.length >= 2) {
+            const minRtt = Math.min(...this.mgr.clockSamples.map((s) => s.rtt))
+            if (rtt > Math.max(1200, minRtt * 3.5)) {
+              break
+            }
+          }
           this.mgr.clockSamples.push({ rtt, offset })
-          if (this.mgr.clockSamples.length > 5) this.mgr.clockSamples.shift()
-          const sortedOffsets = [...this.mgr.clockSamples].map((s) => s.offset).sort((a, b) => a - b)
-          const medianOffset = sortedOffsets[Math.floor(sortedOffsets.length / 2)] || 0
+          if (this.mgr.clockSamples.length > 7) this.mgr.clockSamples.shift()
+          const bestSamples = [...this.mgr.clockSamples]
+            .sort((a, b) => a.rtt - b.rtt)
+            .slice(0, 3)
+          const medianOf = (vals) => {
+            const sorted = [...vals].sort((a, b) => a - b)
+            const mid = Math.floor(sorted.length / 2)
+            return sorted.length % 2 === 1
+              ? sorted[mid]
+              : (sorted[mid - 1] + sorted[mid]) / 2
+          }
+          const medianOffset = Math.round(medianOf(bestSamples.map((s) => s.offset)))
+          const medianRtt = Math.round(medianOf(bestSamples.map((s) => s.rtt)))
           this.mgr.updateState({
-            rttMs: Math.round(rtt),
+            rttMs: medianRtt,
             clockOffsetMs: medianOffset
           })
         }
@@ -621,6 +652,9 @@ export class RoomController {
       case 'JAM_PLAY_STATE': {
         if (this.mgr.state.role === 'guest') {
           this.mgr.lastHostPacketAt = Date.now()
+          if (typeof data.seq === 'number' && this.mgr.lastAppliedSeq > 0 && data.seq < this.mgr.lastAppliedSeq) {
+            return
+          }
           const pktTs = Number(data.hostTimestamp || data.timestamp) || Date.now()
           if (this.mgr.lastPlayStateTimestamp && pktTs < this.mgr.lastPlayStateTimestamp - 50) {
             return

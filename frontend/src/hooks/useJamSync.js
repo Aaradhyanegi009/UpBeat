@@ -35,6 +35,7 @@ export function useJamSync({
   const [initialJamSection, setInitialJamSection] = useState('')
   const [jamReactions, setJamReactions] = useState([])
   const remoteJamGuardTimerRef = useRef(null)
+  const lastPendingSeekRef = useRef({ vid: '', sec: 0 })
 
   const activateRemoteJamGuard = useCallback((durationMs = 350) => {
     remoteJamGuardRef.current = true
@@ -117,10 +118,19 @@ export function useJamSync({
             queueRef.current = data.queue
             setQueue(data.queue)
           }
+          const targetVid = data.track?.video_id || currentTrackRef.current?.video_id || ''
           if (data.isPlaying === false) {
             isPlayingRef.current = false
             setIsPlaying(false)
-            window.UpBeatControls?.forcePause?.(typeof data.currentTime === 'number' ? data.currentTime : undefined)
+            window.UpBeatControls?.forcePause?.(
+              typeof data.currentTime === 'number' ? data.currentTime : undefined,
+              targetVid
+            )
+            if (typeof data.currentTime === 'number') {
+              lastPendingSeekRef.current = { vid: targetVid, sec: data.currentTime }
+            } else if (trackChanged) {
+              lastPendingSeekRef.current = { vid: targetVid, sec: 0 }
+            }
             jamManager.reportDriftStatus(0, 'LOCKED')
             return
           }
@@ -128,10 +138,10 @@ export function useJamSync({
             if (!isPlayingRef.current || data.forcePlayState) {
               isPlayingRef.current = true
               setIsPlaying(true)
-              window.UpBeatControls?.forcePlay?.()
+              window.UpBeatControls?.forcePlay?.(undefined, targetVid)
             }
           }
-          if (data.track?.video_id || currentTrackRef.current?.video_id) {
+          if (targetVid) {
             const localTime = trackChanged ? 0 : (window.UpBeatControls?.getCurrentTime?.() || 0)
             const drift = evaluateAudioDrift(
               localTime,
@@ -140,16 +150,33 @@ export function useJamSync({
               clockOffsetMs || 0,
               Boolean(data.isPlaying)
             )
-            if (drift.action === 'SEEK') {
-              window.UpBeatControls?.seekTo?.(drift.targetTime, true)
-              if (trackChanged && drift.targetTime > 0.5) {
-                setTimeout(() => window.UpBeatControls?.seekTo?.(drift.targetTime, true), 80)
+            if (trackChanged) {
+              if (drift.action === 'SEEK' || drift.targetTime > 0.5) {
+                window.UpBeatControls?.seekTo?.(drift.targetTime, true, targetVid)
+                lastPendingSeekRef.current = { vid: targetVid, sec: drift.targetTime }
+              } else {
+                lastPendingSeekRef.current = { vid: targetVid, sec: 0 }
               }
-              window.UpBeatControls?.setPlaybackRate?.(1.0)
-            } else if (drift.action === 'RAMP') {
-              window.UpBeatControls?.setPlaybackRate?.(drift.playbackRate)
             } else {
-              window.UpBeatControls?.setPlaybackRate?.(1.0)
+              const readiness = window.UpBeatControls?.getPlaybackReadiness?.()
+              if (readiness && (readiness.vid !== targetVid || readiness.readyState < 2)) {
+                if (readiness.vid === targetVid) {
+                  window.UpBeatControls?.setPlaybackRate?.(1.0)
+                }
+                const prevSeekSec = lastPendingSeekRef.current.vid === targetVid ? lastPendingSeekRef.current.sec : 0
+                if (drift.action === 'SEEK' && Math.abs(drift.targetTime - prevSeekSec) >= 3.0) {
+                  window.UpBeatControls?.seekTo?.(drift.targetTime, true, targetVid)
+                  lastPendingSeekRef.current = { vid: targetVid, sec: drift.targetTime }
+                }
+              } else if (drift.action === 'SEEK') {
+                window.UpBeatControls?.seekTo?.(drift.targetTime, true, targetVid)
+                lastPendingSeekRef.current = { vid: targetVid, sec: drift.targetTime }
+                window.UpBeatControls?.setPlaybackRate?.(1.0)
+              } else if (drift.action === 'RAMP') {
+                window.UpBeatControls?.setPlaybackRate?.(drift.playbackRate)
+              } else {
+                window.UpBeatControls?.setPlaybackRate?.(1.0)
+              }
             }
             jamManager.reportDriftStatus(drift.driftMs, drift.syncTier)
           }
@@ -164,8 +191,9 @@ export function useJamSync({
             setCurrentTrack(data.track)
             isPlayingRef.current = true
             setIsPlaying(true)
-            window.UpBeatControls?.seekTo?.(0, true)
-            window.UpBeatControls?.forcePlay?.(0)
+            lastPendingSeekRef.current = { vid: data.track.video_id || '', sec: 0 }
+            window.UpBeatControls?.seekTo?.(0, true, data.track.video_id)
+            window.UpBeatControls?.forcePlay?.(0, data.track.video_id)
           } else if (data.action === 'PLAY') {
             isPlayingRef.current = true
             setIsPlaying(true)

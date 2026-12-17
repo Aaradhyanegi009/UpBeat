@@ -588,6 +588,85 @@ class TestStreamingAndOffline(unittest.TestCase):
             self.assertEqual(sent_hdrs["X-Youtube-Client-Version"], "1.02")
             self.assertEqual(sent_hdrs["X-Goog-Visitor-Id"], "CgtBodyVisitor01")
 
+    def test_clen_zero_bytes_0_1_reuses_probe_without_duplicate_upstream_get(self):
+        vid = "dQw4w9WgXcQ"
+        _STREAM_CACHE[vid] = {
+            "url": "https://redirector.googlevideo.com/probe-reuse",
+            "mime": "audio/mp4",
+            "clen": 0,
+            "ua": "TEST-UA",
+            "duration": 200,
+        }
+        get_calls = 0
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            nonlocal get_calls
+            get_calls += 1
+            return _FakeUpstreamResponse(
+                206,
+                chunks=[b"AB"],
+                headers={"Content-Range": "bytes 0-1/4000000"},
+            )
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=dict(_STREAM_CACHE[vid])), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            res = self.client.get(f"/api/audio/{vid}", headers={"Range": "bytes=0-1"})
+
+        self.assertEqual(res.status_code, 206)
+        self.assertEqual(res.content, b"AB")
+        self.assertEqual(get_calls, 1)
+
+    def test_upstream_200_without_range_streams_past_1mb(self):
+        vid = "vLTajJOv-s4"
+        chunk_sz = offline_mod._STREAM_CHUNK_BYTES
+        p1 = b"X" * 600000
+        p2 = b"Y" * 600000
+        p3 = b"Z" * 100000
+        stream_info = {
+            "url": "https://redirector.googlevideo.com/no-range-200",
+            "mime": "audio/mp4",
+            "clen": 0,
+            "ua": "TEST-UA",
+            "duration": 200,
+        }
+        _STREAM_CACHE[vid] = dict(stream_info)
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            return _FakeUpstreamResponse(200, chunks=[p1, p2, p3], headers={})
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=dict(stream_info)), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            res = self.client.get(f"/api/audio/{vid}")
+
+        self.assertEqual(res.status_code, 200)
+        self.assertGreater(len(res.content), chunk_sz)
+        self.assertEqual(res.content, p1 + p2 + p3)
+
+    def test_truncated_aligned_window_returns_502_instead_of_looping(self):
+        vid = "kJQP7kiw5Fk"
+        stream_info = {
+            "url": "https://redirector.googlevideo.com/short-window",
+            "mime": "audio/mp4",
+            "clen": offline_mod._STREAM_CHUNK_BYTES * 2,
+            "ua": "TEST-UA",
+            "duration": 220,
+        }
+        _STREAM_CACHE[vid] = dict(stream_info)
+        offline_mod._invalidate_window_cache(vid)
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            # Returns only 512 bytes when a 64KB range [0..65535] was requested inside 1MB window
+            return _FakeUpstreamResponse(206, chunks=[b"W" * 512])
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=dict(stream_info)), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            res = self.client.get(f"/api/audio/{vid}", headers={"Range": "bytes=0-65535"})
+
+        self.assertEqual(res.status_code, 502)
+
 
 if __name__ == "__main__":
     unittest.main()

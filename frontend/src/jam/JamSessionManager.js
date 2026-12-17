@@ -66,6 +66,7 @@ export class JamSessionManager {
 
     this.syncInterval = null
     this.pingInterval = null
+    this.playStateConfirmTimer = null
     this.clockSamples = []
     this.destroyed = false
     this._timers = new Set()
@@ -342,6 +343,7 @@ export class JamSessionManager {
       clearTimeout(id)
     }
     this._timers.clear()
+    if (this.playStateConfirmTimer) { clearTimeout(this.playStateConfirmTimer); this.playStateConfirmTimer = null }
     if (this.hostDisconnectTimer) { clearTimeout(this.hostDisconnectTimer); this.hostDisconnectTimer = null }
     if (this.socialSseReconnectTimer) { clearTimeout(this.socialSseReconnectTimer); this.socialSseReconnectTimer = null }
     if (this.roomSseReconnectTimer) { clearTimeout(this.roomSseReconnectTimer); this.roomSseReconnectTimer = null }

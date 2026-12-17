@@ -91,6 +91,10 @@ function NowPlayingView({
   const lyricsSectionRef = useRef(null)
   const wasPlayingBeforeVideoRef = useRef(false)
   const prevShowVideoRef = useRef(Boolean(showVideo))
+  const videoIframeRef = useRef(null)
+  const latestVideoTimeRef = useRef(null)
+  const hasVideoTelemetryRef = useRef(false)
+  const videoHandshakeTimerRef = useRef(null)
 
   const vid = track?.video_id || resolvedVid
   const thumbUrl = track?.thumbnail || (vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : '')
@@ -99,13 +103,45 @@ function NowPlayingView({
   const coverFallback = artUrl(track, false) || thumbUrl
   const trackKey = vid || `${track?.title || ''}|${track?.artist || ''}`
 
+  const clearVideoHandshakeTimer = () => {
+    if (videoHandshakeTimerRef.current) {
+      clearTimeout(videoHandshakeTimerRef.current)
+      videoHandshakeTimerRef.current = null
+    }
+  }
+
+  const sendVideoListeningHandshake = () => {
+    try {
+      videoIframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+        '*'
+      )
+    } catch {}
+  }
+
+  const handleVideoIframeLoad = () => {
+    sendVideoListeningHandshake()
+    clearVideoHandshakeTimer()
+    videoHandshakeTimerRef.current = setTimeout(() => {
+      videoHandshakeTimerRef.current = null
+      if (!hasVideoTelemetryRef.current) {
+        sendVideoListeningHandshake()
+      }
+    }, 300)
+  }
+
   useEffect(() => {
     wasPlayingBeforeVideoRef.current = false
     setVideoStartSec(0)
+    latestVideoTimeRef.current = null
+    hasVideoTelemetryRef.current = false
+    clearVideoHandshakeTimer()
   }, [trackKey])
 
   useEffect(() => {
     if (showVideo && !prevShowVideoRef.current) {
+      latestVideoTimeRef.current = null
+      hasVideoTelemetryRef.current = false
       setVideoStartSec((prev) => {
         if (prev > 0) return prev
         const liveSec = Number(
@@ -118,9 +154,51 @@ function NowPlayingView({
       })
     } else if (!showVideo && prevShowVideoRef.current) {
       setVideoStartSec(0)
+      latestVideoTimeRef.current = null
+      hasVideoTelemetryRef.current = false
+      clearVideoHandshakeTimer()
     }
     prevShowVideoRef.current = Boolean(showVideo)
   }, [showVideo])
+
+  useEffect(() => {
+    if (!showVideo) {
+      clearVideoHandshakeTimer()
+      return
+    }
+    const handleVideoMessage = (e) => {
+      const frameWindow = videoIframeRef.current?.contentWindow
+      const isYoutubeOrigin =
+        e.origin === 'https://www.youtube-nocookie.com' ||
+        e.origin === 'https://www.youtube.com'
+      const matchesSource = Boolean(frameWindow && e.source === frameWindow)
+      if (!matchesSource && !(isYoutubeOrigin && !e.source)) return
+
+      let msg = e.data
+      if (typeof msg === 'string') {
+        try {
+          msg = JSON.parse(msg)
+        } catch {
+          return
+        }
+      }
+      if (
+        msg?.event === 'infoDelivery' &&
+        typeof msg?.info?.currentTime === 'number' &&
+        Number.isFinite(msg.info.currentTime) &&
+        msg.info.currentTime >= 0
+      ) {
+        hasVideoTelemetryRef.current = true
+        latestVideoTimeRef.current = msg.info.currentTime
+        clearVideoHandshakeTimer()
+      }
+    }
+    window.addEventListener('message', handleVideoMessage)
+    return () => {
+      window.removeEventListener('message', handleVideoMessage)
+      clearVideoHandshakeTimer()
+    }
+  }, [showVideo, trackKey])
 
   useEffect(() => {
     if (!vid) {
@@ -145,10 +223,38 @@ function NowPlayingView({
     lyricsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
+  const exitVideoMode = (resumeAudio = false) => {
+    const syncedSec = latestVideoTimeRef.current
+    clearVideoHandshakeTimer()
+    setVideoStartSec(0)
+    latestVideoTimeRef.current = null
+    hasVideoTelemetryRef.current = false
+
+    if (syncedSec !== null && syncedSec >= 0) {
+      if (window.UpBeatControls?.seekTo) {
+        window.UpBeatControls.seekTo(syncedSec, false)
+      } else {
+        onSeek?.(syncedSec)
+      }
+    }
+
+    const shouldResume = resumeAudio && (wasPlayingBeforeVideoRef.current || isPlaying)
+    wasPlayingBeforeVideoRef.current = false
+    // Resume active deck only when exiting video mode with audio resume requested
+    if (shouldResume) {
+      if (window.UpBeatControls?.forcePlay) {
+        window.UpBeatControls.forcePlay()
+      } else if (!isPlaying) {
+        onTogglePlay?.()
+      }
+    }
+    if (setShowVideo) setShowVideo(false)
+  }
+
   const openFullLyrics = (select = false) => {
     setLyricsSelectStart(select)
     setShowLyrics(true)
-    if (showVideo && setShowVideo) setShowVideo(false)
+    if (showVideo) exitVideoMode(false)
   }
 
   const handleOpenExternal = () => {
@@ -174,6 +280,8 @@ function NowPlayingView({
         0
       )
       setVideoStartSec(Number.isFinite(liveSec) && liveSec > 0 ? Math.floor(liveSec) : 0)
+      latestVideoTimeRef.current = null
+      hasVideoTelemetryRef.current = false
       if (showLyrics) setShowLyrics(false)
       wasPlayingBeforeVideoRef.current = Boolean(isPlaying)
       // Pause via active-deck controller / isPlaying state so midTrackStall watchdog stays idle
@@ -184,35 +292,15 @@ function NowPlayingView({
           onTogglePlay?.()
         }
       }
+      if (setShowVideo) setShowVideo(true)
     } else {
-      setVideoStartSec(0)
-      const shouldResume = wasPlayingBeforeVideoRef.current || isPlaying
-      wasPlayingBeforeVideoRef.current = false
-      // Resume active deck only when exiting video mode
-      if (shouldResume) {
-        if (window.UpBeatControls?.forcePlay) {
-          window.UpBeatControls.forcePlay()
-        } else if (!isPlaying) {
-          onTogglePlay?.()
-        }
-      }
+      exitVideoMode(true)
     }
-    if (setShowVideo) setShowVideo(nextShow)
   }
 
   const handleClose = () => {
-    if (showVideo && setShowVideo) {
-      setShowVideo(false)
-      setVideoStartSec(0)
-      const shouldResume = wasPlayingBeforeVideoRef.current || isPlaying
-      wasPlayingBeforeVideoRef.current = false
-      if (shouldResume) {
-        if (window.UpBeatControls?.forcePlay) {
-          window.UpBeatControls.forcePlay()
-        } else if (!isPlaying) {
-          onTogglePlay?.()
-        }
-      }
+    if (showVideo) {
+      exitVideoMode(true)
     }
     if (onClose) onClose()
   }
@@ -249,6 +337,13 @@ function NowPlayingView({
   const viewCountStr = extendedMeta?.viewCount
     ? `${extendedMeta.viewCount} views`
     : (track?.reason && track.reason.includes('views') ? track.reason.split('•')[0].trim() : '')
+
+  const iframeOriginParam =
+    typeof window !== 'undefined' &&
+    (window.location?.protocol === 'http:' || window.location?.protocol === 'https:') &&
+    window.location?.origin
+      ? `&origin=${encodeURIComponent(window.location.origin)}`
+      : ''
 
   return (
     <div
@@ -328,9 +423,11 @@ function NowPlayingView({
           >
             {showVideo && vid ? (
               <iframe
+                ref={videoIframeRef}
                 key={vid}
-                src={`https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&playsinline=1&controls=1&rel=0&modestbranding=1${videoStartSec > 0 ? `&start=${Math.floor(videoStartSec)}` : ''}`}
+                src={`https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&playsinline=1&controls=1&rel=0&modestbranding=1&enablejsapi=1${iframeOriginParam}${videoStartSec > 0 ? `&start=${Math.floor(videoStartSec)}` : ''}`}
                 title={track.title}
+                onLoad={handleVideoIframeLoad}
                 className="w-full h-full border-0 select-none rounded-2xl sm:rounded-3xl"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                 allowFullScreen
