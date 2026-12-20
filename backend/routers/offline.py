@@ -13,7 +13,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import requests as ext_requests
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -59,6 +59,10 @@ _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MB bounded ranges for stable streaming
 _WINDOW_CACHE_MAX_WINDOWS = 24  # Up to 24 MB total read-ahead RAM across recent tracks
 _WINDOW_CACHE_LOCK = threading.Lock()
 _WINDOW_INFLIGHT_LOCKS: Dict[Tuple[str, int], threading.Lock] = {}
+_WINDOW_PREFETCH_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="upbeat-win-prefetch"
+)
+_WINDOW_PREFETCH_INFLIGHT: Set[Tuple[str, int]] = set()
 _PARTIAL_WINDOW_CACHE: "OrderedDict[Tuple[str, int], Tuple[str, bytes]]" = OrderedDict()
 _MATERIALIZE_LOCKS_GUARD = threading.Lock()
 _MATERIALIZE_LOCKS: "OrderedDict[str, threading.Lock]" = OrderedDict()
@@ -99,6 +103,24 @@ def _read_probe_bytes(resp: Any, limit: int = 2) -> bytes:
     return bytes(buf[:limit])
 
 
+def _refresh_stream_source_info(
+    video_id: str,
+    stream_lookup,
+    invalidate_fn,
+    title: str,
+    artist: str,
+    expected_duration: int,
+    fallback_ua: str,
+) -> Optional[Tuple[str, str, int]]:
+    """Invalidates stream & window caches and returns refreshed (url, ua, clen)."""
+    invalidate_fn(video_id)
+    _invalidate_window_cache(video_id)
+    fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
+    if fresh and fresh.get("url"):
+        return fresh["url"], fresh.get("ua", fallback_ua), int(fresh.get("clen") or 0)
+    return None
+
+
 def _refresh_stream_source(
     video_id: str,
     stream_lookup,
@@ -109,11 +131,11 @@ def _refresh_stream_source(
     fallback_ua: str,
 ) -> Optional[Tuple[str, str]]:
     """Invalidates stream & window caches and attempts a fresh upstream stream lookup."""
-    invalidate_fn(video_id)
-    _invalidate_window_cache(video_id)
-    fresh = stream_lookup(video_id, title=title, artist=artist, expected_duration=expected_duration)
-    if fresh and fresh.get("url"):
-        return fresh["url"], fresh.get("ua", fallback_ua)
+    res = _refresh_stream_source_info(
+        video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, fallback_ua
+    )
+    if res:
+        return res[0], res[1]
     return None
 
 
@@ -149,6 +171,58 @@ def _invalidate_window_cache(video_id: str) -> None:
             _WINDOW_INFLIGHT_LOCKS.pop(k, None)
 
 
+def _schedule_window_prefetch(
+    video_id: str,
+    next_win: int,
+    total_size: int,
+    stream_url: str,
+    ua: str,
+    stream_lookup,
+    invalidate_fn,
+    title: str,
+    artist: str,
+    expected_duration: int,
+) -> None:
+    """Asynchronously prefetches the next aligned 1 MB window if not already cached or in-flight."""
+    if total_size <= 0 or next_win < 0 or next_win >= total_size:
+        return
+    next_key = (video_id, next_win)
+    with _WINDOW_CACHE_LOCK:
+        cached = _PARTIAL_WINDOW_CACHE.get(next_key)
+        if cached and cached[0] == stream_url:
+            return
+        if next_key in _WINDOW_PREFETCH_INFLIGHT:
+            return
+        _WINDOW_PREFETCH_INFLIGHT.add(next_key)
+
+    def _run() -> None:
+        try:
+            _get_or_fetch_aligned_window(
+                video_id,
+                next_win,
+                total_size,
+                stream_url,
+                ua,
+                stream_lookup,
+                invalidate_fn,
+                title,
+                artist,
+                expected_duration,
+                prefetch_next=False,
+            )
+        except Exception:
+            pass
+        finally:
+            with _WINDOW_CACHE_LOCK:
+                _WINDOW_PREFETCH_INFLIGHT.discard(next_key)
+
+    try:
+        _WINDOW_PREFETCH_POOL.submit(_run)
+    except Exception:
+        with _WINDOW_CACHE_LOCK:
+            _WINDOW_PREFETCH_INFLIGHT.discard(next_key)
+
+
 def _get_or_fetch_aligned_window(
     video_id: str,
     win_start: int,
@@ -160,30 +234,64 @@ def _get_or_fetch_aligned_window(
     title: str,
     artist: str,
     expected_duration: int,
+    prefetch_next: bool = True,
 ) -> Tuple[Optional[bytes], str, str]:
     """
     Fetches & caches a 1 MB aligned byte window for sequential small-Range browser/WKWebView
-    requests (e.g. Apple AVFoundation 64 KB chunks), deduplicating concurrent range fetches
-    and propagating refreshed (active_url, active_ua).
+    requests (e.g. Apple AVFoundation 64 KB chunks), deduplicating concurrent range fetches,
+    scheduling 1-window background read-ahead, and propagating refreshed (active_url, active_ua).
     """
     cache_key = (video_id, win_start)
+    cached_hit: Optional[bytes] = None
     with _WINDOW_CACHE_LOCK:
         cached = _PARTIAL_WINDOW_CACHE.get(cache_key)
         if cached and cached[0] == stream_url:
             _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
-            return cached[1], stream_url, ua
-        if len(_WINDOW_INFLIGHT_LOCKS) > 256:
-            idle_keys = [k for k, lk in _WINDOW_INFLIGHT_LOCKS.items() if k != cache_key and not lk.locked()]
-            for k in idle_keys[:128]:
-                _WINDOW_INFLIGHT_LOCKS.pop(k, None)
-        win_lock = _WINDOW_INFLIGHT_LOCKS.setdefault(cache_key, threading.Lock())
+            cached_hit = cached[1]
+        else:
+            if len(_WINDOW_INFLIGHT_LOCKS) > 256:
+                idle_keys = [k for k, lk in _WINDOW_INFLIGHT_LOCKS.items() if k != cache_key and not lk.locked()]
+                for k in idle_keys[:128]:
+                    _WINDOW_INFLIGHT_LOCKS.pop(k, None)
+            win_lock = _WINDOW_INFLIGHT_LOCKS.setdefault(cache_key, threading.Lock())
+    if cached_hit is not None:
+        if prefetch_next and win_start + _STREAM_CHUNK_BYTES < total_size:
+            _schedule_window_prefetch(
+                video_id,
+                win_start + _STREAM_CHUNK_BYTES,
+                total_size,
+                stream_url,
+                ua,
+                stream_lookup,
+                invalidate_fn,
+                title,
+                artist,
+                expected_duration,
+            )
+        return cached_hit, stream_url, ua
 
     with win_lock:
+        cached_hit = None
         with _WINDOW_CACHE_LOCK:
             cached = _PARTIAL_WINDOW_CACHE.get(cache_key)
             if cached and cached[0] == stream_url:
                 _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
-                return cached[1], stream_url, ua
+                cached_hit = cached[1]
+        if cached_hit is not None:
+            if prefetch_next and win_start + _STREAM_CHUNK_BYTES < total_size:
+                _schedule_window_prefetch(
+                    video_id,
+                    win_start + _STREAM_CHUNK_BYTES,
+                    total_size,
+                    stream_url,
+                    ua,
+                    stream_lookup,
+                    invalidate_fn,
+                    title,
+                    artist,
+                    expected_duration,
+                )
+            return cached_hit, stream_url, ua
 
         win_end = min(win_start + _STREAM_CHUNK_BYTES - 1, total_size - 1)
         expected_win_len = max(0, win_end - win_start + 1)
@@ -200,11 +308,14 @@ def _get_or_fetch_aligned_window(
                 )
                 if r.status_code in (403, 410) or (r.status_code == 200 and win_start > 0):
                     if attempt == 0:
-                        refreshed = _refresh_stream_source(
+                        refreshed = _refresh_stream_source_info(
                             video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, active_ua
                         )
                         if refreshed:
-                            active_url, active_ua = refreshed
+                            new_url, new_ua, new_clen = refreshed
+                            if new_clen > 0 and total_size > 0 and new_clen != total_size:
+                                return None, active_url, active_ua
+                            active_url, active_ua = new_url, new_ua
                             continue
                     else:
                         invalidate_fn(video_id)
@@ -212,6 +323,12 @@ def _get_or_fetch_aligned_window(
                     return None, active_url, active_ua
                 if r.status_code not in (200, 206):
                     return None, active_url, active_ua
+                if r.status_code == 206 and total_size > 0:
+                    cr = r.headers.get("Content-Range", "")
+                    if "/" in cr:
+                        total_part = cr.rsplit("/", 1)[1].strip()
+                        if total_part.isdigit() and int(total_part) != total_size:
+                            return None, active_url, active_ua
                 buf = bytearray()
                 for piece in r.iter_content(chunk_size=65536):
                     if piece:
@@ -224,27 +341,46 @@ def _get_or_fetch_aligned_window(
                 data = bytes(buf)
                 if len(data) == 0 or (expected_win_len > 0 and len(data) < expected_win_len):
                     if attempt == 0:
-                        refreshed = _refresh_stream_source(
+                        refreshed = _refresh_stream_source_info(
                             video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, active_ua
                         )
                         if refreshed:
-                            active_url, active_ua = refreshed
+                            new_url, new_ua, new_clen = refreshed
+                            if new_clen > 0 and total_size > 0 and new_clen != total_size:
+                                return None, active_url, active_ua
+                            active_url, active_ua = new_url, new_ua
                             continue
-                    return (data if len(data) > 0 else None), active_url, active_ua
+                    return None, active_url, active_ua
                 if expected_win_len > 0 and len(data) >= expected_win_len:
                     with _WINDOW_CACHE_LOCK:
                         _PARTIAL_WINDOW_CACHE[cache_key] = (active_url, data)
                         _PARTIAL_WINDOW_CACHE.move_to_end(cache_key)
                         while len(_PARTIAL_WINDOW_CACHE) > _WINDOW_CACHE_MAX_WINDOWS:
                             _PARTIAL_WINDOW_CACHE.popitem(last=False)
+                if prefetch_next and win_start + _STREAM_CHUNK_BYTES < total_size:
+                    _schedule_window_prefetch(
+                        video_id,
+                        win_start + _STREAM_CHUNK_BYTES,
+                        total_size,
+                        active_url,
+                        active_ua,
+                        stream_lookup,
+                        invalidate_fn,
+                        title,
+                        artist,
+                        expected_duration,
+                    )
                 return data, active_url, active_ua
             except ext_requests.RequestException:
                 if attempt == 0:
-                    refreshed = _refresh_stream_source(
+                    refreshed = _refresh_stream_source_info(
                         video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, active_ua
                     )
                     if refreshed:
-                        active_url, active_ua = refreshed
+                        new_url, new_ua, new_clen = refreshed
+                        if new_clen > 0 and total_size > 0 and new_clen != total_size:
+                            return None, active_url, active_ua
+                        active_url, active_ua = new_url, new_ua
                         continue
                 return None, active_url, active_ua
             finally:
@@ -544,7 +680,7 @@ def stream_audio_endpoint(
 
     if os.path.exists(local_path):
         file_size = os.path.getsize(local_path)
-        if (expected_duration > 60 and file_size < 800000) or file_size < 50000 or file_size == _STREAM_CHUNK_BYTES:
+        if (expected_duration > 60 and file_size < 800000) or file_size < 50000:
             try:
                 os.remove(local_path)
             except OSError:
@@ -671,6 +807,7 @@ def stream_audio_endpoint(
         active_ua = ua
         while pos <= end:
             win_start = (pos // _STREAM_CHUNK_BYTES) * _STREAM_CHUNK_BYTES
+            should_prefetch_next = end >= win_start + (_STREAM_CHUNK_BYTES // 2)
             win_data, active_url, active_ua = _get_or_fetch_aligned_window(
                 video_id,
                 win_start,
@@ -682,6 +819,7 @@ def stream_audio_endpoint(
                 title,
                 artist,
                 expected_duration,
+                prefetch_next=should_prefetch_next,
             )
             if not win_data:
                 raise HTTPException(status_code=502, detail="Upstream audio window unavailable")
@@ -835,7 +973,7 @@ def stream_audio_endpoint(
                         if target_end is not None and sent > target_end:
                             break
             except ext_requests.RequestException:
-                pass
+                raise
             finally:
                 try:
                     passthrough_resp.close()
@@ -872,6 +1010,25 @@ def stream_audio_endpoint(
         cur_url = active_url
         cur_ua = active_ua
         refreshes = stream_refresh_attempts
+        committed_total = total_size
+
+        def _try_midstream_refresh():
+            nonlocal refreshes, cur_url, cur_ua
+            if refreshes < 3:
+                refreshes += 1
+                refreshed = _refresh_stream_source_info(
+                    video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, cur_ua
+                )
+                if refreshed:
+                    new_url, new_ua, new_clen = refreshed
+                    if new_clen > 0 and committed_total > 0 and new_clen != committed_total:
+                        raise RuntimeError("Upstream stream format changed mid-transfer")
+                    cur_url, cur_ua = new_url, new_ua
+                    return True
+            else:
+                invalidate_fn(video_id)
+                _invalidate_window_cache(video_id)
+            return False
 
         while target_end is None or pos <= target_end:
             chunk_end = (
@@ -888,20 +1045,32 @@ def stream_audio_endpoint(
                     timeout=15,
                 )
                 if r.status_code in (403, 410) or (r.status_code == 200 and pos > 0):
-                    if refreshes < 3:
-                        refreshes += 1
-                        refreshed = _refresh_stream_source(
-                            video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, cur_ua
-                        )
-                        if refreshed:
-                            cur_url, cur_ua = refreshed
-                            continue
-                    else:
-                        invalidate_fn(video_id)
-                        _invalidate_window_cache(video_id)
+                    if _try_midstream_refresh():
+                        continue
+                    break
+                if r.status_code == 416:
                     break
                 if r.status_code not in (200, 206):
                     break
+
+                cr = r.headers.get("Content-Range", "") if r.status_code == 206 else ""
+                parsed_chunk_end: Optional[int] = None
+                parsed_total: Optional[int] = None
+                if cr and "/" in cr:
+                    range_part, total_part = cr.rsplit("/", 1)
+                    if total_part.strip().isdigit():
+                        parsed_total = int(total_part.strip())
+                        if committed_total > 0 and parsed_total != committed_total:
+                            invalidate_fn(video_id)
+                            _invalidate_window_cache(video_id)
+                            break
+                        if committed_total <= 0:
+                            committed_total = parsed_total
+                    if "-" in range_part:
+                        end_str = range_part.rsplit("-", 1)[-1].strip()
+                        if end_str.isdigit():
+                            parsed_chunk_end = int(end_str)
+
                 received = 0
                 for piece in r.iter_content(chunk_size=65536):
                     if piece:
@@ -909,26 +1078,20 @@ def stream_audio_endpoint(
                         pos += len(piece)
                         yield piece
                 if received == 0:
-                    if target_end is not None and pos <= target_end and refreshes < 3:
-                        refreshes += 1
-                        refreshed = _refresh_stream_source(
-                            video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, cur_ua
-                        )
-                        if refreshed:
-                            cur_url, cur_ua = refreshed
+                    if (target_end is None or pos <= target_end) and refreshes < 3:
+                        if _try_midstream_refresh():
                             continue
                     break
-                if target_end is None and received < _STREAM_CHUNK_BYTES:
+                if (
+                    target_end is None
+                    and parsed_total is not None
+                    and parsed_chunk_end is not None
+                    and parsed_chunk_end >= parsed_total - 1
+                ):
                     break
             except ext_requests.RequestException:
-                if refreshes < 3:
-                    refreshes += 1
-                    refreshed = _refresh_stream_source(
-                        video_id, stream_lookup, invalidate_fn, title, artist, expected_duration, cur_ua
-                    )
-                    if refreshed:
-                        cur_url, cur_ua = refreshed
-                        continue
+                if refreshes < 3 and _try_midstream_refresh():
+                    continue
                 break
             finally:
                 if r is not None:
@@ -970,7 +1133,7 @@ def download_audio_endpoint(
 
     if os.path.exists(local_path):
         file_size = os.path.getsize(local_path)
-        if file_size < 50000 or file_size == _STREAM_CHUNK_BYTES:
+        if file_size < 50000:
             try:
                 os.remove(local_path)
             except OSError:

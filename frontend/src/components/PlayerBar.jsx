@@ -255,6 +255,7 @@ export default function PlayerBar({
   const loadWatchdogGraceRef = useRef(null)
   const errorRetryCountRef = useRef({})
   const nearEndStallTimerRef = useRef(null)
+  const externalPauseTimerRef = useRef(null)
   const resolvedVidRef = useRef(resolvedVid)
   resolvedVidRef.current = resolvedVid
   const useIframeFallbackRef = useRef(useIframeFallback)
@@ -280,6 +281,13 @@ export default function PlayerBar({
     }
   }
 
+  const clearExternalPauseCheck = () => {
+    if (externalPauseTimerRef.current) {
+      clearTimeout(externalPauseTimerRef.current)
+      externalPauseTimerRef.current = null
+    }
+  }
+
   const trackRef = useRef(currentTrack)
   const getTrackTriggerKey = (vid = resolvedVidRef.current) => {
     const t = trackRef.current
@@ -297,6 +305,7 @@ export default function PlayerBar({
   }
 
   const isScrubbingRef = useRef(false)
+  const scrubTimeRef = useRef(0)
   const lastNativeReportSecRef = useRef(0)
   const currentTimeRef = useRef(0)
   const lastUiTimeRef = useRef(-1)
@@ -308,6 +317,13 @@ export default function PlayerBar({
     nowPlayingOpenRef.current = Boolean(nowPlayingOpen)
     showLyricsRef.current = Boolean(showLyrics)
   }, [nowPlayingOpen, showLyrics])
+
+  useEffect(() => {
+    if (!nowPlayingOpen && showVideo) {
+      showVideoRef.current = false
+      setShowVideo(false)
+    }
+  }, [nowPlayingOpen, showVideo])
 
   const syncUiCurrentTime = (cur, force = false) => {
     currentTimeRef.current = cur
@@ -963,6 +979,8 @@ export default function PlayerBar({
   const forcePlayDirect = (targetSec, expectedVid = null) => {
     isPlayingRef.current = true
     setIsPlaying(true)
+    lastCurChangeTimeRef.current = Date.now()
+    clearExternalPauseCheck()
     if (!isExpectedTrackVid(expectedVid)) {
       clearNearEndStallCheck()
       finishCrossfadeNow()
@@ -1205,7 +1223,7 @@ export default function PlayerBar({
 
   useEffect(() => {
     const activeVid = resolvedVid || track?.video_id
-    pruneIdleAudioUrls([activeVid, upNextTrackRef.current?.video_id].filter(Boolean))
+    pruneIdleAudioUrls([activeVid, upNextTrackRef.current?.video_id, fadeOutAudioRef.current?.dataset?.vid].filter(Boolean))
   }, [resolvedVid, track?.video_id])
 
   // Resolve video_id if track lacks one
@@ -1229,6 +1247,7 @@ export default function PlayerBar({
 
     clearEndTriggered()
     clearNearEndStallCheck()
+    clearExternalPauseCheck()
     errorRetryCountRef.current = {}
     prematureRetryVidRef.current = ''
     isRecoveringStreamRef.current = false
@@ -1247,6 +1266,7 @@ export default function PlayerBar({
     currentTimeRef.current = startSec
     setCurrentTime(startSec)
     setScrubTime(startSec)
+    isScrubbingRef.current = false
     setIsScrubbing(false)
     lastCurPosRef.current = startSec
     lastCurChangeTimeRef.current = Date.now()
@@ -1403,6 +1423,14 @@ export default function PlayerBar({
     if (playerRef.current && typeof playerRef.current.stopVideo === 'function') {
       try { playerRef.current.stopVideo() } catch {}
       currentVidRef.current = ''
+    }
+
+    const syncDeckLoop = (activeEl, otherEl) => {
+      try {
+        const shouldLoop = repeatModeRef.current === 'one' && !(sleepTimerRef.current?.active && sleepTimerRef.current?.mode === 'end_of_track')
+        if (activeEl) activeEl.loop = shouldLoop
+        if (otherEl && otherEl !== activeEl) otherEl.loop = false
+      } catch {}
     }
 
     const tryNextFallback = () => {
@@ -1699,6 +1727,7 @@ export default function PlayerBar({
         const prevActiveDeck = activeDeckRef.current
         incomingDeckRef.current = targetDeck
         activeDeckRef.current = targetDeck
+        syncDeckLoop(targetAudio, currentActive)
         fadeOutAudioRef.current = currentActive
         targetAudio.volume = 0
         let started = true
@@ -1749,6 +1778,7 @@ export default function PlayerBar({
           if (currentActive) {
             unloadAudio(targetAudio)
             activeDeckRef.current = currentActive === audioRefA.current ? 'A' : 'B'
+            syncDeckLoop(currentActive, targetAudio)
             currentActive.dataset.vid = resolvedVid
             delete currentActive.dataset.standbyVid
             resetDeckPlaybackProps(currentActive)
@@ -1827,10 +1857,12 @@ export default function PlayerBar({
           unloadAudio(currentActive)
         }
         activeDeckRef.current = targetDeck
+        syncDeckLoop(targetAudio, currentActive)
         incomingDeckRef.current = ''
         targetAudio.volume = targetVol
         if (isPlayingRef.current) {
           targetAudio.play().catch((err) => {
+            if (cancelled || err?.name === 'AbortError') return
             if (err?.name === 'NotAllowedError') {
               setIsPlaying(false)
               isPlayingRef.current = false
@@ -1840,6 +1872,7 @@ export default function PlayerBar({
             if (currentActive && currentActive !== targetAudio) {
               unloadAudio(targetAudio)
               activeDeckRef.current = currentActive === audioRefA.current ? 'A' : 'B'
+              syncDeckLoop(currentActive, targetAudio)
               currentActive.dataset.vid = resolvedVid
               delete currentActive.dataset.standbyVid
               resetDeckPlaybackProps(currentActive)
@@ -1847,6 +1880,7 @@ export default function PlayerBar({
               currentActive.volume = targetVol
               currentActive.load()
               currentActive.play().catch((err2) => {
+                if (cancelled || err2?.name === 'AbortError') return
                 if (err2?.name === 'NotAllowedError') {
                   setIsPlaying(false)
                   isPlayingRef.current = false
@@ -1880,10 +1914,18 @@ export default function PlayerBar({
       return
     }
 
+    if (useIframeFallback) {
+      finishCrossfadeNow()
+      unloadAudio(audioRefA.current)
+      unloadAudio(audioRefB.current)
+    }
+
     const activeAudio = getActiveAudio()
     if (!useIframeFallback && activeAudio && resolvedVid) {
       if (isPlaying) {
-        if (activeAudio.getAttribute('src')) {
+        lastCurChangeTimeRef.current = Date.now()
+        clearExternalPauseCheck()
+        if (activeAudio.getAttribute('src') && activeAudio.dataset.vid === resolvedVidRef.current) {
           // Restore full volume in case a pause interrupted a crossfade mid-way
           // (sleep timer's own final-30s fade is left alone).
           const st = sleepTimerRef.current
@@ -2074,6 +2116,7 @@ export default function PlayerBar({
   // Optimized progress ticker: 250ms when app is active; 1500ms when hidden/in-background to save battery & CPU
   useEffect(() => {
     if (!isPlaying || playbackMode !== 'app' || showVideo) return
+    lastCurChangeTimeRef.current = Date.now()
 
     let timerId = null
     let isCancelled = false
@@ -2205,6 +2248,7 @@ export default function PlayerBar({
         // Early Overlap Crossfade Trigger: start next song `xfadeSec` seconds before current song ends
         if (
           xfade > 0 &&
+          Boolean(upNextTrackRef.current) &&
           repeatModeRef.current !== 'one' &&
           !isEndSleep &&
           effectiveEndDur > xfade + 6 &&
@@ -2297,7 +2341,12 @@ export default function PlayerBar({
 
     notifyNativePlaybackRef.current?.(nativePlaying, nativeCur, nativeDur, nativeTrack, nativeThumb)
 
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+    const hasNativeMediaShell = Boolean(
+      window.webkit?.messageHandlers?.upbeatNative ||
+      window.UpBeatNative?.updatePlayback
+    )
+
+    if (!hasNativeMediaShell && typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         if (nativeTrack && typeof window.MediaMetadata !== 'undefined') {
           const artUrl = nativeTrack.thumbnail || (resolvedVid ? `https://i.ytimg.com/vi/${resolvedVid}/hqdefault.jpg` : '')
@@ -2393,7 +2442,10 @@ export default function PlayerBar({
     return () => window.removeEventListener('upbeat-car-seek', onCarSeek)
   }, [])
 
-  useEffect(() => () => clearNearEndStallCheck(), [])
+  useEffect(() => () => {
+    clearNearEndStallCheck()
+    clearExternalPauseCheck()
+  }, [])
 
   const recoverStreamAtCurrentTime = async (audioEl, deck, vid) => {
     if (!audioEl || !vid) return false
@@ -2431,7 +2483,26 @@ export default function PlayerBar({
         const direct = await resolveStandaloneAudio(vid, trackRef.current, { bypassCache: true })
         nextUrl = direct?.url || ''
       }
-      if (!nextUrl || activeDeckRef.current !== deck || audioEl.dataset.vid !== resolvedVidRef.current) {
+      if (
+        activeDeckRef.current !== deck ||
+        audioEl.dataset.vid !== resolvedVidRef.current ||
+        !isPlayingRef.current ||
+        showVideoRef.current ||
+        useIframeFallbackRef.current
+      ) {
+        if (pendingSeekSecRef.current === resumeAt) pendingSeekSecRef.current = null
+        return false
+      }
+      if (
+        Math.abs((audioEl.currentTime || 0) - resumeAt) > 0.35 &&
+        !audioEl.paused &&
+        audioEl.readyState >= 3 &&
+        !audioEl.error
+      ) {
+        pendingSeekSecRef.current = null
+        return true
+      }
+      if (!nextUrl) {
         return false
       }
       audioEl.dataset.targetDur = String(authoritativeDurationRef.current || 0)
@@ -2467,6 +2538,7 @@ export default function PlayerBar({
       prematureRetryVidRef.current !== vid &&
       !nearEndStallTimerRef.current
     ) {
+      const midStallWaitMs = audioEl.networkState === 2 && !audioEl.error ? 9000 : 4000
       nearEndStallTimerRef.current = setTimeout(() => {
         nearEndStallTimerRef.current = null
         if (
@@ -2480,10 +2552,10 @@ export default function PlayerBar({
         }
         if (audioEl.dataset.vid !== resolvedVidRef.current || audioEl.dataset.vid !== vid) return
         const liveCur = audioEl.currentTime || 0
-        if (Math.abs(liveCur - cur) < 0.25 && (audioEl.ended || audioEl.paused || audioEl.readyState < 3)) {
+        if (audioEl.readyState < 3 && Math.abs(liveCur - cur) < 0.25) {
           recoverStreamAtCurrentTime(audioEl, deck, vid)
         }
-      }, 4000)
+      }, midStallWaitMs)
       return
     }
 
@@ -2524,6 +2596,8 @@ export default function PlayerBar({
 
   const handleScrubStart = () => {
     clearNearEndStallCheck()
+    isScrubbingRef.current = true
+    scrubTimeRef.current = currentTimeRef.current
     setIsScrubbing(true)
     setScrubTime(currentTime)
   }
@@ -2531,6 +2605,7 @@ export default function PlayerBar({
   const handleScrubChange = (e) => {
     const val = Number(e.target.value)
     if (isScrubbingRef.current) {
+      scrubTimeRef.current = val
       setScrubTime(val)
     } else {
       commitSeek(val)
@@ -2539,7 +2614,8 @@ export default function PlayerBar({
 
   const handleScrubEnd = (e) => {
     if (!isScrubbingRef.current) return
-    const val = Number(e?.target?.value ?? scrubTime)
+    const val = Number(e?.target?.value ?? scrubTimeRef.current)
+    isScrubbingRef.current = false
     setIsScrubbing(false)
     commitSeek(val)
   }
@@ -2597,6 +2673,7 @@ export default function PlayerBar({
               } else {
                 if (
                   xfade > 0 &&
+                  Boolean(upNextTrackRef.current) &&
                   repeatModeRef.current !== 'one' &&
                   effectiveEndDur > xfade + 6 &&
                   cur >= effectiveEndDur - xfade &&
@@ -2611,6 +2688,7 @@ export default function PlayerBar({
             }
           }}
           onLoadedMetadata={(e) => {
+            if (useIframeFallbackRef.current) return
             const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
             if (!isTargetDeck) return
             setIsLoadingStream(false)
@@ -2629,6 +2707,7 @@ export default function PlayerBar({
             }
           }}
           onLoadedData={(e) => {
+            if (useIframeFallbackRef.current) return
             const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
             if (!isTargetDeck) return
             setIsLoadingStream(false)
@@ -2637,6 +2716,7 @@ export default function PlayerBar({
             }
           }}
           onCanPlay={(e) => {
+            if (useIframeFallbackRef.current) return
             const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
             if (!isTargetDeck) return
             setIsLoadingStream(false)
@@ -2651,6 +2731,7 @@ export default function PlayerBar({
             }
           }}
           onPlay={(e) => {
+            if (useIframeFallbackRef.current) return
             const isTargetDeck = (activeDeckRef.current === deck || incomingDeckRef.current === deck) && e.currentTarget.dataset.vid === resolvedVidRef.current
             if (!isTargetDeck || !isPlayingRef.current || showVideoRef.current) {
               try {
@@ -2659,16 +2740,70 @@ export default function PlayerBar({
               return
             }
             setIsLoadingStream(false)
-            clearLoadWatchdog()
+            if ((e.currentTarget.currentTime || 0) >= 0.25) {
+              clearLoadWatchdog()
+            }
             clearNearEndStallCheck()
+            clearExternalPauseCheck()
             setIsPlaying(true)
             isPlayingRef.current = true
             lastCurChangeTimeRef.current = Date.now()
             notifyNativePlaybackRef.current?.(true, e.currentTarget.currentTime || 0, effectiveDurationRef.current)
           }}
-          onPause={() => {
+          onPause={(e) => {
+            const audioEl = e.currentTarget
             // Synthetic pause events fired by the browser during buffering, source changes,
-            // or deck swaps must NEVER flip the user's playback state to paused!
+            // or deck swaps must NEVER immediately flip the user's playback state to paused.
+            // If the active deck remains paused for 500ms while healthy, treat it as an external OS pause.
+            if (
+              activeDeckRef.current === deck &&
+              audioEl.dataset.vid === resolvedVidRef.current &&
+              !useIframeFallbackRef.current &&
+              !audioEl.ended &&
+              !audioEl.error &&
+              audioEl.readyState >= 2 &&
+              isPlayingRef.current &&
+              !showVideoRef.current &&
+              !fadeIntervalRef.current &&
+              !isRecoveringStreamRef.current &&
+              !isScrubbingRef.current
+            ) {
+              clearExternalPauseCheck()
+              const pausedVid = audioEl.dataset.vid
+              externalPauseTimerRef.current = setTimeout(() => {
+                externalPauseTimerRef.current = null
+                if (
+                  activeDeckRef.current !== deck ||
+                  audioEl.dataset.vid !== resolvedVidRef.current ||
+                  audioEl.dataset.vid !== pausedVid ||
+                  useIframeFallbackRef.current
+                ) {
+                  return
+                }
+                if (
+                  audioEl.paused &&
+                  !audioEl.ended &&
+                  !audioEl.error &&
+                  audioEl.readyState >= 2 &&
+                  isPlayingRef.current &&
+                  !isRecoveringStreamRef.current &&
+                  !fadeIntervalRef.current &&
+                  !showVideoRef.current &&
+                  !isScrubbingRef.current
+                ) {
+                  isPlayingRef.current = false
+                  setIsPlaying(false)
+                  clearNearEndStallCheck()
+                  const pausePos = audioEl.currentTime || currentTimeRef.current || 0
+                  notifyNativePlaybackRef.current?.(false, pausePos, effectiveDurationRef.current)
+                  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+                    try {
+                      navigator.mediaSession.playbackState = 'paused'
+                    } catch {}
+                  }
+                }
+              }, 500)
+            }
           }}
           onWaiting={(e) => {
             if (activeDeckRef.current === deck && e.currentTarget.dataset.vid === resolvedVidRef.current) {
@@ -2884,7 +3019,9 @@ export default function PlayerBar({
                 onTouchStart={handleScrubStart}
                 onChange={handleScrubChange}
                 onPointerUp={handleScrubEnd}
+                onPointerCancel={handleScrubEnd}
                 onTouchEnd={handleScrubEnd}
+                onTouchCancel={handleScrubEnd}
                 onMouseUp={handleScrubEnd}
                 disabled={!track || isSafariMode}
                 className="ub-range sm flex-1"

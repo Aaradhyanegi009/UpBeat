@@ -572,3 +572,174 @@ test('innertube visitor_id allowlist, VISIONOS header matching, and /api/audio ?
     fs.rmSync(ws.root, { recursive: true, force: true })
   }
 })
+
+test('electron server prefers itag 140 over itag 18, skips 403 VISIONOS client on retry, and serves multi-range requests from chunked 1 MB windows', async () => {
+  const ws = createTempWorkspace()
+  const port = await getFreePort()
+  const { server, url } = await startServer({
+    portCandidates: [port],
+    staticDir: ws.staticDir,
+    userDataDir: ws.userDataDir
+  })
+
+  const origFetch = globalThis.fetch
+  const CHUNK_SZ = 1048576
+  const totalBytes = CHUNK_SZ + 32768
+  const fullPayload = Buffer.alloc(totalBytes)
+  for (let i = 0; i < totalBytes; i += 1) {
+    fullPayload[i] = i % 251
+  }
+
+  const seenPlayerClients = []
+  const seenCdnRequests = []
+
+  try {
+    globalThis.fetch = async (target, opts = {}) => {
+      const targetStr = String(target)
+      if (targetStr.startsWith(url)) {
+        return origFetch(target, opts)
+      }
+
+      if (targetStr.startsWith('https://www.youtube.com/youtubei/v1/visitor_id')) {
+        return new Response(JSON.stringify({ responseContext: { visitorData: 'CgtElecVisitor01' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+
+      if (targetStr.startsWith('https://www.youtube.com/youtubei/v1/player')) {
+        const parsed = JSON.parse(opts.body)
+        const clientName = parsed?.context?.client?.clientName
+        seenPlayerClients.push(clientName)
+        if (clientName === 'VISIONOS') {
+          return new Response(
+            JSON.stringify({
+              playabilityStatus: { status: 'OK' },
+              videoDetails: { lengthSeconds: '220' },
+              streamingData: {
+                formats: [
+                  {
+                    itag: 18,
+                    mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                    contentLength: String(totalBytes),
+                    url: 'https://cdn.example.test/visionos-18.mp4'
+                  }
+                ],
+                adaptiveFormats: [
+                  {
+                    itag: 140,
+                    mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                    bitrate: 128000,
+                    contentLength: String(totalBytes),
+                    url: 'https://cdn.example.test/visionos-140.m4a'
+                  }
+                ]
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { lengthSeconds: '220' },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                  contentLength: String(totalBytes),
+                  url: `https://cdn.example.test/${clientName.toLowerCase()}-18.mp4`
+                }
+              ],
+              adaptiveFormats: [
+                {
+                  itag: 140,
+                  mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                  bitrate: 128000,
+                  contentLength: String(totalBytes),
+                  url: `https://cdn.example.test/${clientName.toLowerCase()}-140.m4a`
+                }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      if (targetStr.startsWith('https://cdn.example.test/')) {
+        const rng = opts.headers?.Range || opts.headers?.range || ''
+        seenCdnRequests.push({ url: targetStr, range: rng })
+        if (targetStr.endsWith('visionos-140.m4a')) {
+          return new Response('forbidden', { status: 403 })
+        }
+        const m = /^bytes=(\d+)-(\d+)$/.exec(rng)
+        assert.ok(m, `Expected bounded Range header, got: ${rng}`)
+        const s = Number(m[1])
+        const e = Math.min(Number(m[2]), totalBytes - 1)
+        return new Response(fullPayload.subarray(s, e + 1), {
+          status: 206,
+          headers: {
+            'Content-Type': 'audio/mp4',
+            'Content-Range': `bytes ${s}-${e}/${totalBytes}`,
+            'Content-Length': String(e - s + 1)
+          }
+        })
+      }
+
+      throw new Error(`Unexpected upstream URL in test: ${targetStr}`)
+    }
+
+    // 1. First small-range request: picks itag 140, gets 403 on VISIONOS, skips VISIONOS to ANDROID, fetches window 0
+    const r1 = await origFetch(`${url}/api/audio/ElecWinTst1`, {
+      headers: { Range: 'bytes=0-65535' }
+    })
+    assert.equal(r1.status, 206)
+    assert.equal(r1.headers.get('content-range'), `bytes 0-65535/${totalBytes}`)
+    const b1 = Buffer.from(await r1.arrayBuffer())
+    assert.deepEqual(b1, fullPayload.subarray(0, 65536))
+
+    // 2. Second small-range request inside window 0: served from cached 1 MB window
+    const r2 = await origFetch(`${url}/api/audio/ElecWinTst1`, {
+      headers: { Range: 'bytes=65536-131071' }
+    })
+    assert.equal(r2.status, 206)
+    assert.equal(r2.headers.get('content-range'), `bytes 65536-131071/${totalBytes}`)
+    const b2 = Buffer.from(await r2.arrayBuffer())
+    assert.deepEqual(b2, fullPayload.subarray(65536, 131072))
+
+    // 3. Multi-window range spanning 1 MB boundary (window 0 -> window 1)
+    const spanStart = CHUNK_SZ - 8192
+    const spanEnd = CHUNK_SZ + 8191
+    const r3 = await origFetch(`${url}/api/audio/ElecWinTst1`, {
+      headers: { Range: `bytes=${spanStart}-${spanEnd}` }
+    })
+    assert.equal(r3.status, 206)
+    assert.equal(r3.headers.get('content-range'), `bytes ${spanStart}-${spanEnd}/${totalBytes}`)
+    const b3 = Buffer.from(await r3.arrayBuffer())
+    assert.deepEqual(b3, fullPayload.subarray(spanStart, spanEnd + 1))
+
+    assert.deepEqual(seenPlayerClients, ['VISIONOS', 'ANDROID'])
+    assert.equal(
+      seenCdnRequests.some((r) => r.url.includes('-18.mp4')),
+      false
+    )
+    assert.equal(seenCdnRequests[0].url, 'https://cdn.example.test/visionos-140.m4a')
+    assert.equal(seenCdnRequests[0].range, `bytes=0-${CHUNK_SZ - 1}`)
+
+    const androidCdnRanges = seenCdnRequests
+      .filter((r) => r.url === 'https://cdn.example.test/android-140.m4a')
+      .map((r) => r.range)
+    assert.ok(androidCdnRanges.includes(`bytes=0-${CHUNK_SZ - 1}`))
+    assert.ok(androidCdnRanges.includes(`bytes=${CHUNK_SZ}-${totalBytes - 1}`))
+    // Small subranges (0-65535, 65536-131071, spanStart-spanEnd) must never hit upstream directly
+    assert.equal(androidCdnRanges.includes('bytes=0-65535'), false)
+    assert.equal(androidCdnRanges.includes('bytes=65536-131071'), false)
+    assert.equal(androidCdnRanges.includes(`bytes=${spanStart}-${spanEnd}`), false)
+  } finally {
+    globalThis.fetch = origFetch
+    server.closeAllConnections?.()
+    await new Promise((r) => server.close(r))
+    fs.rmSync(ws.root, { recursive: true, force: true })
+  }
+})

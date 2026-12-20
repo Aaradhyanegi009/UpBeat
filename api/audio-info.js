@@ -91,11 +91,11 @@ function pickBestAudioFormat(adaptiveFormats = [], progressiveFormats = []) {
     .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))
 
   return (
-    progressive.find((f) => f.itag === 18) ||
-    progressive[0] ||
     nonHeM4a.find((f) => f.itag === 140) ||
     nonHeM4a.find((f) => (f.mimeType || '').includes('mp4a.40.2')) ||
     nonHeM4a[0] ||
+    progressive.find((f) => f.itag === 18) ||
+    progressive[0] ||
     adaptive.find((f) => f.itag === 251) ||
     adaptive.find((f) => f.itag !== 139 && f.itag !== 599 && !(f.mimeType || '').includes('mp4a.40.5')) ||
     adaptive[0] ||

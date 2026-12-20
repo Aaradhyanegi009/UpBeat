@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 try:
     from curator import analyze_taste_dna, curate_playlist
     from routers import resolve_main_attr
+    from routers.offline import _invalidate_window_cache
     from safari_bridge import extract_all_safari_yt_tracks
     from youtube_search import (
         VIDEO_ID_REGEX,
@@ -35,6 +36,7 @@ try:
 except ImportError:
     from backend.curator import analyze_taste_dna, curate_playlist
     from backend.routers import resolve_main_attr
+    from backend.routers.offline import _invalidate_window_cache
     from backend.safari_bridge import extract_all_safari_yt_tracks
     from backend.youtube_search import (
         VIDEO_ID_REGEX,
@@ -63,7 +65,7 @@ def _get_app_version() -> str:
                 return str(ver)
     except Exception:
         pass
-    return "1.0.1"
+    return "1.1.2"
 
 
 _APP_VERSION = _get_app_version()
@@ -293,6 +295,7 @@ def audio_info_endpoint(
     if retry or refresh:
         invalidate_fn = resolve_main_attr("invalidate_stream_cache", invalidate_stream_cache)
         invalidate_fn(clean_id)
+        _invalidate_window_cache(clean_id)
 
     fn = resolve_main_attr("get_audio_stream_url", get_audio_stream_url)
     info = fn(clean_id, title=title, artist=artist, expected_duration=expected_duration)
@@ -307,8 +310,6 @@ def audio_info_endpoint(
         q_params.append(f"artist={urllib.parse.quote(artist)}")
     if expected_duration:
         q_params.append(f"expected_duration={expected_duration}")
-    if retry or refresh:
-        q_params.append("retry=1")
     qs = f"?{'&'.join(q_params)}" if q_params else ""
     return {
         "video_id": resolved_id,

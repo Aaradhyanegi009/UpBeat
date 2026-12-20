@@ -398,11 +398,13 @@ def get_audio_stream_url(
                         and (f.get("acodec") != "none" or "audio" in (f.get("mimeType") or ""))
                     ]
                     if direct_audio:
+                        audio_only = [f for f in direct_audio if f.get("vcodec") == "none"]
+                        pool = audio_only or direct_audio
                         non_he = [
-                            f for f in direct_audio
+                            f for f in pool
                             if str(f.get("format_id") or "") not in ("139", "599")
                         ]
-                        chosen_fmt = (non_he or direct_audio)[-1]
+                        chosen_fmt = (non_he or pool)[-1]
 
                 stream_url = chosen_fmt.get("url") if chosen_fmt else None
                 if stream_url:

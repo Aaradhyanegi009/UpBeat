@@ -22,6 +22,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -202,10 +207,11 @@ public class UpBeatLocalAudioServerTest {
 
         List<String> v1Ranges = mUpstream.getV1Ranges();
         List<String> v2Ranges = mUpstream.getV2Ranges();
-        assertTrue("Expected window 0 request on v1", v1Ranges.contains("bytes=0-1048575"));
-        assertTrue("Expected window 1 request on v1", v1Ranges.contains("bytes=1048576-2097151"));
-        assertTrue("Expected healed window 1 request on v2", v2Ranges.contains("bytes=1048576-2097151"));
-        assertTrue("Expected window 2 request on v2", v2Ranges.contains("bytes=2097152-2621439"));
+        long c = UpBeatLocalAudioServer.CHUNK_SIZE;
+        assertTrue("Expected window 0 request on v1", v1Ranges.contains("bytes=0-" + (c - 1L)));
+        assertTrue("Expected window 1 request on v1", v1Ranges.contains("bytes=" + c + "-" + ((2L * c) - 1L)));
+        assertTrue("Expected healed window 1 request on v2", v2Ranges.contains("bytes=" + c + "-" + ((2L * c) - 1L)));
+        assertTrue("Expected window 2 request on v2", v2Ranges.contains("bytes=" + (2L * c) + "-" + ((3L * c) - 1L)));
     }
 
     @Test
@@ -221,7 +227,10 @@ public class UpBeatLocalAudioServerTest {
 
         assertArrayEquals(mPayload, received);
         assertTrue("Expected initial bytes=0-1 probe", mUpstream.getV2Ranges().contains("bytes=0-1"));
-        assertTrue("Expected aligned 1MB window 0", mUpstream.getV2Ranges().contains("bytes=0-1048575"));
+        assertTrue(
+            "Expected aligned 512KB window 0",
+            mUpstream.getV2Ranges().contains("bytes=0-" + (UpBeatLocalAudioServer.CHUNK_SIZE - 1L))
+        );
     }
 
     @Test
@@ -235,9 +244,9 @@ public class UpBeatLocalAudioServerTest {
         assertEquals("*", opt.getHeaderField("Access-Control-Allow-Origin"));
         opt.disconnect();
 
-        // Range straddling window 0 (..1048575) and window 1 (1048576..)
-        int start = 1000000;
-        int end = 1100000;
+        // Range straddling window 0 and window 1
+        int start = UpBeatLocalAudioServer.CHUNK_SIZE - 48576;
+        int end = UpBeatLocalAudioServer.CHUNK_SIZE + 51424;
         HttpURLConnection partial = (HttpURLConnection) new URL(baseUrl + "/api/audio/" + TEST_VID).openConnection();
         partial.setRequestMethod("GET");
         partial.setRequestProperty("Range", "bytes=" + start + "-" + end);
@@ -299,6 +308,184 @@ public class UpBeatLocalAudioServerTest {
         localConn.disconnect();
     }
 
+    @Test
+    public void concurrentRequestsDoNotDeadlockRequestPool() throws Exception {
+        final int concurrentCount = 6;
+        final CountDownLatch allAtUpstream = new CountDownLatch(concurrentCount);
+        final CountDownLatch releaseUpstream = new CountDownLatch(1);
+        mUpstream.setSlowGate(allAtUpstream, releaseUpstream);
+
+        String baseUrl = mProxy.startIfNeeded(new SimpleBridge(mUpstream.url("/slow.m4a"), TOTAL_BYTES, 200L));
+        ExecutorService clients = Executors.newFixedThreadPool(concurrentCount);
+        try {
+            List<Future<byte[]>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrentCount; i++) {
+                final String vid = String.format(Locale.US, "TestVid%04d", i);
+                futures.add(clients.submit(() -> {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/api/audio/" + vid).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Range", "bytes=0-1023");
+                    assertEquals(206, conn.getResponseCode());
+                    byte[] data = readBytes(conn.getInputStream());
+                    conn.disconnect();
+                    return data;
+                }));
+            }
+
+            assertTrue(
+                "All concurrent requests should enter upstream simultaneously without pool deadlock",
+                allAtUpstream.await(5L, TimeUnit.SECONDS)
+            );
+            releaseUpstream.countDown();
+
+            byte[] expected = new byte[1024];
+            System.arraycopy(mPayload, 0, expected, 0, 1024);
+            for (Future<byte[]> f : futures) {
+                assertArrayEquals(expected, f.get(5L, TimeUnit.SECONDS));
+            }
+        } finally {
+            releaseUpstream.countDown();
+            clients.shutdownNow();
+        }
+    }
+
+    @Test
+    public void midStreamHealWithDifferentContentLengthRefusesSplicing() throws Exception {
+        mUpstream.setInject403OnV1Window1(true);
+        final long altTotal = TOTAL_BYTES - 12345L;
+        final AtomicInteger resolveCount = new AtomicInteger(0);
+
+        UpBeatLocalAudioServer.StreamBridge bridge = new UpBeatLocalAudioServer.StreamBridge() {
+            @Override
+            public UpBeatLocalAudioServer.ResolvedStream resolveStream(
+                String videoId,
+                String title,
+                String artist,
+                long expectedDurationSec,
+                boolean bypassCache
+            ) {
+                int n = resolveCount.incrementAndGet();
+                if (bypassCache || n > 1) {
+                    return new UpBeatLocalAudioServer.ResolvedStream(
+                        mUpstream.url("/v2_diff.m4a"),
+                        "TestAgent/1.0",
+                        videoId,
+                        "audio/webm",
+                        213L,
+                        altTotal,
+                        System.currentTimeMillis() + 600_000L,
+                        false,
+                        null
+                    );
+                }
+                return new UpBeatLocalAudioServer.ResolvedStream(
+                    mUpstream.url("/v1.m4a"),
+                    "TestAgent/1.0",
+                    videoId,
+                    "audio/mp4",
+                    213L,
+                    TOTAL_BYTES,
+                    System.currentTimeMillis() + 600_000L,
+                    false,
+                    null
+                );
+            }
+
+            @Override
+            public void invalidateStream(String videoId) {}
+        };
+
+        String baseUrl = mProxy.startIfNeeded(bridge);
+        HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/api/audio/" + TEST_VID).openConnection();
+        conn.setRequestMethod("GET");
+        assertEquals(200, conn.getResponseCode());
+        byte[] received = readBytes(conn.getInputStream());
+        conn.disconnect();
+
+        assertEquals(UpBeatLocalAudioServer.CHUNK_SIZE, received.length);
+        byte[] expectedPrefix = new byte[UpBeatLocalAudioServer.CHUNK_SIZE];
+        System.arraycopy(mPayload, 0, expectedPrefix, 0, UpBeatLocalAudioServer.CHUNK_SIZE);
+        assertArrayEquals(expectedPrefix, received);
+        assertTrue(
+            "Mismatched contentLength stream must not be fetched/spliced into committed stream",
+            mUpstream.getDiffRanges().isEmpty()
+        );
+    }
+
+    @Test
+    public void distinctRetryTimestampImmediatelyTriggersFreshResolution() throws Exception {
+        final AtomicInteger bypassCount = new AtomicInteger(0);
+
+        UpBeatLocalAudioServer.StreamBridge bridge = new UpBeatLocalAudioServer.StreamBridge() {
+            @Override
+            public UpBeatLocalAudioServer.ResolvedStream resolveStream(
+                String videoId,
+                String title,
+                String artist,
+                long expectedDurationSec,
+                boolean bypassCache
+            ) {
+                int call = bypassCache ? bypassCount.incrementAndGet() : bypassCount.get();
+                String path = call >= 2 ? "/v2.m4a" : "/v1.m4a";
+                return new UpBeatLocalAudioServer.ResolvedStream(
+                    mUpstream.url(path),
+                    "TestAgent/1.0",
+                    videoId,
+                    "audio/mp4",
+                    213L,
+                    TOTAL_BYTES,
+                    System.currentTimeMillis() + 600_000L,
+                    false,
+                    null
+                );
+            }
+
+            @Override
+            public void invalidateStream(String videoId) {}
+        };
+
+        String baseUrl = mProxy.startIfNeeded(bridge);
+
+        // 1. /api/audio-info/?retry=1 triggers bypass #1
+        HttpURLConnection infoConn = (HttpURLConnection) new URL(
+            baseUrl + "/api/audio-info/" + TEST_VID + "?retry=1"
+        ).openConnection();
+        assertEquals(200, infoConn.getResponseCode());
+        readUtf8(infoConn.getInputStream());
+        infoConn.disconnect();
+        assertEquals(1, bypassCount.get());
+
+        // 2. Immediate follow-up /api/audio/?retry=1 skips duplicate bypass within 4s
+        HttpURLConnection sameTokenConn = (HttpURLConnection) new URL(
+            baseUrl + "/api/audio/" + TEST_VID + "?retry=1"
+        ).openConnection();
+        sameTokenConn.setRequestProperty("Range", "bytes=0-255");
+        assertEquals(206, sameTokenConn.getResponseCode());
+        readBytes(sameTokenConn.getInputStream());
+        sameTokenConn.disconnect();
+        assertEquals(1, bypassCount.get());
+
+        // 3. Immediate distinct retry=<ts> (well within 8s) triggers fresh bypass #2
+        HttpURLConnection ts1Conn = (HttpURLConnection) new URL(
+            baseUrl + "/api/audio/" + TEST_VID + "?retry=1700000001234"
+        ).openConnection();
+        ts1Conn.setRequestProperty("Range", "bytes=0-255");
+        assertEquals(206, ts1Conn.getResponseCode());
+        readBytes(ts1Conn.getInputStream());
+        ts1Conn.disconnect();
+        assertEquals(2, bypassCount.get());
+
+        // 4. Another distinct retry=<ts> triggers fresh bypass #3
+        HttpURLConnection ts2Conn = (HttpURLConnection) new URL(
+            baseUrl + "/api/audio/" + TEST_VID + "?retry=1700000005678"
+        ).openConnection();
+        ts2Conn.setRequestProperty("Range", "bytes=0-255");
+        assertEquals(206, ts2Conn.getResponseCode());
+        readBytes(ts2Conn.getInputStream());
+        ts2Conn.disconnect();
+        assertEquals(3, bypassCount.get());
+    }
+
     private static byte[] readBytes(InputStream is) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
@@ -353,7 +540,10 @@ public class UpBeatLocalAudioServerTest {
         private final byte[] mData;
         private final List<String> mV1Ranges = Collections.synchronizedList(new ArrayList<>());
         private final List<String> mV2Ranges = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> mDiffRanges = Collections.synchronizedList(new ArrayList<>());
         private volatile boolean mInject403OnV1Window1 = false;
+        private volatile CountDownLatch mSlowArriveLatch = null;
+        private volatile CountDownLatch mSlowReleaseLatch = null;
         private volatile boolean mRunning = false;
         private ServerSocket mServerSocket;
         private Thread mAcceptThread;
@@ -364,6 +554,11 @@ public class UpBeatLocalAudioServerTest {
 
         void setInject403OnV1Window1(boolean inject) {
             mInject403OnV1Window1 = inject;
+        }
+
+        void setSlowGate(CountDownLatch arriveLatch, CountDownLatch releaseLatch) {
+            mSlowArriveLatch = arriveLatch;
+            mSlowReleaseLatch = releaseLatch;
         }
 
         void start() throws IOException {
@@ -401,6 +596,12 @@ public class UpBeatLocalAudioServerTest {
             }
         }
 
+        List<String> getDiffRanges() {
+            synchronized (mDiffRanges) {
+                return new ArrayList<>(mDiffRanges);
+            }
+        }
+
         private void handle(Socket socket) {
             try (Socket s = socket) {
                 BufferedInputStream in = new BufferedInputStream(s.getInputStream());
@@ -426,6 +627,19 @@ public class UpBeatLocalAudioServerTest {
                     mV1Ranges.add(rangeHeader);
                 } else if ("/v2.m4a".equals(path) && rangeHeader != null) {
                     mV2Ranges.add(rangeHeader);
+                } else if ("/v2_diff.m4a".equals(path) && rangeHeader != null) {
+                    mDiffRanges.add(rangeHeader);
+                }
+
+                if ("/slow.m4a".equals(path)) {
+                    CountDownLatch arrive = mSlowArriveLatch;
+                    CountDownLatch release = mSlowReleaseLatch;
+                    if (arrive != null && release != null) {
+                        arrive.countDown();
+                        try {
+                            release.await(10L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {}
+                    }
                 }
 
                 long start = 0L;
@@ -442,7 +656,7 @@ public class UpBeatLocalAudioServerTest {
                     }
                 }
 
-                if (mInject403OnV1Window1 && "/v1.m4a".equals(path) && start == 1048576L) {
+                if (mInject403OnV1Window1 && "/v1.m4a".equals(path) && start == UpBeatLocalAudioServer.CHUNK_SIZE) {
                     byte[] resp = ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .getBytes(StandardCharsets.US_ASCII);
                     out.write(resp);

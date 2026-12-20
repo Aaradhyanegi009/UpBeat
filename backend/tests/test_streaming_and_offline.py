@@ -1,5 +1,9 @@
+import asyncio
 import os
 import tempfile
+import threading
+import time
+import types
 import unittest
 import warnings
 from unittest.mock import MagicMock, patch
@@ -554,11 +558,16 @@ class TestStreamingAndOffline(unittest.TestCase):
             _STREAM_CACHE[video_id] = dict(fresh_info)
             return dict(fresh_info)
 
+        offline_mod._PARTIAL_WINDOW_CACHE[(vid, 0)] = ("https://redirector.googlevideo.com/stale", b"stale-bytes")
+        offline_mod._PARTIAL_WINDOW_CACHE[("otherVid001", 0)] = ("https://redirector.googlevideo.com/other", b"other-bytes")
+
         with patch.object(main_mod, "get_audio_stream_url", side_effect=fake_lookup):
             r = self.client.get(f"/api/audio-info/{vid}?retry=1")
 
         self.assertEqual(r.status_code, 200)
-        self.assertIn("retry=1", r.json()["url"])
+        self.assertNotIn("retry=1", r.json()["url"])
+        self.assertNotIn((vid, 0), offline_mod._PARTIAL_WINDOW_CACHE)
+        self.assertIn(("otherVid001", 0), offline_mod._PARTIAL_WINDOW_CACHE)
         self.assertEqual(calls, [vid])
 
         fake_post_resp = MagicMock()
@@ -666,6 +675,116 @@ class TestStreamingAndOffline(unittest.TestCase):
             res = self.client.get(f"/api/audio/{vid}", headers={"Range": "bytes=0-65535"})
 
         self.assertEqual(res.status_code, 502)
+
+    def test_second_half_window_read_prefetches_next_aligned_window(self):
+        vid = "M7lc1UVf-VE"
+        chunk_sz = offline_mod._STREAM_CHUNK_BYTES
+        full_payload = bytes((i % 251) for i in range(chunk_sz * 2))
+        stream_info = {
+            "url": "https://redirector.googlevideo.com/prefetch-window",
+            "mime": "audio/mp4",
+            "clen": len(full_payload),
+            "ua": "TEST-UA",
+            "duration": 240,
+        }
+        _STREAM_CACHE[vid] = dict(stream_info)
+        offline_mod._invalidate_window_cache(vid)
+        seen_ranges = []
+        ranges_lock = threading.Lock()
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            rng = (headers or {}).get("Range", "")
+            with ranges_lock:
+                seen_ranges.append(rng)
+            bounds = rng.replace("bytes=", "").split("-")
+            s = int(bounds[0])
+            e = min(int(bounds[1]), len(full_payload) - 1)
+            return _FakeUpstreamResponse(
+                206,
+                chunks=[full_payload[s : e + 1]],
+                headers={"Content-Range": f"bytes {s}-{e}/{len(full_payload)}"},
+            )
+
+        with patch.object(main_mod, "get_audio_stream_url", return_value=dict(stream_info)), patch.object(
+            offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get
+        ):
+            req_start = chunk_sz // 2
+            req_end = req_start + 65535
+            res = self.client.get(f"/api/audio/{vid}", headers={"Range": f"bytes={req_start}-{req_end}"})
+            self.assertEqual(res.status_code, 206)
+            self.assertEqual(res.content, full_payload[req_start : req_end + 1])
+
+            cached = None
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with offline_mod._WINDOW_CACHE_LOCK:
+                    cached = offline_mod._PARTIAL_WINDOW_CACHE.get((vid, chunk_sz))
+                    inflight = (vid, chunk_sz) in offline_mod._WINDOW_PREFETCH_INFLIGHT
+                if cached is not None and not inflight:
+                    break
+                time.sleep(0.01)
+
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached[0], stream_info["url"])
+        self.assertEqual(cached[1], full_payload[chunk_sz:])
+        self.assertIn(f"bytes=0-{chunk_sz - 1}", seen_ranges)
+        self.assertIn(f"bytes={chunk_sz}-{chunk_sz * 2 - 1}", seen_ranges)
+
+    def test_midstream_refresh_rejects_mismatched_content_length_splice(self):
+        vid = "vLTajJOv-s4"
+        chunk_sz = offline_mod._STREAM_CHUNK_BYTES
+        chunk_1 = b"A" * chunk_sz
+        old_info = {
+            "url": "https://redirector.googlevideo.com/old-clen",
+            "mime": "audio/mp4",
+            "clen": chunk_sz * 2,
+            "ua": "OLD-UA",
+            "duration": 210,
+        }
+        new_info = {
+            "url": "https://redirector.googlevideo.com/new-clen",
+            "mime": "audio/mp4",
+            "clen": chunk_sz * 2 + 4096,
+            "ua": "NEW-UA",
+            "duration": 210,
+        }
+        _STREAM_CACHE[vid] = dict(old_info)
+        seen_calls = []
+
+        def fake_get(url, headers=None, stream=True, timeout=15):
+            rng = (headers or {}).get("Range", "")
+            seen_calls.append((url, rng))
+            if url == old_info["url"] and rng == f"bytes=0-{chunk_sz - 1}":
+                return _FakeUpstreamResponse(206, chunks=[chunk_1])
+            if url == old_info["url"]:
+                return _FakeUpstreamResponse(403, chunks=[])
+            return _FakeUpstreamResponse(206, chunks=[b"Z" * chunk_sz])
+
+        fake_req = types.SimpleNamespace(
+            method="GET",
+            headers={"Range": f"bytes=0-{chunk_sz * 2 - 1}"},
+        )
+        received = []
+
+        async def _consume(resp):
+            async for piece in resp.body_iterator:
+                received.append(piece)
+
+        with patch.object(
+            main_mod, "get_audio_stream_url", side_effect=[dict(old_info), dict(new_info)]
+        ), patch.object(offline_mod._STREAM_HTTP_SESSION, "get", side_effect=fake_get):
+            resp = offline_mod.stream_audio_endpoint(vid, request=fake_req)
+            with self.assertRaisesRegex(RuntimeError, "format changed mid-transfer"):
+                asyncio.run(_consume(resp))
+
+        self.assertEqual(b"".join(received), chunk_1)
+        self.assertEqual(
+            seen_calls,
+            [
+                (old_info["url"], f"bytes=0-{chunk_sz - 1}"),
+                (old_info["url"], f"bytes={chunk_sz}-{chunk_sz * 2 - 1}"),
+            ],
+        )
 
 
 if __name__ == "__main__":

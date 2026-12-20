@@ -869,9 +869,11 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
     vi.useFakeTimers()
     localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
     let infoCalls = 0
+    const seenInfoUrls = []
     vi.stubGlobal('fetch', vi.fn(async (url) => {
       if (String(url).includes('/api/audio-info/errRetry001')) {
         infoCalls++
+        seenInfoUrls.push(String(url))
         return {
           ok: true,
           status: 200,
@@ -916,7 +918,9 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
     })
 
     expect(infoCalls).toBeGreaterThanOrEqual(2)
-    expect(activeDeck.src).toContain('retry=1')
+    expect(seenInfoUrls.some((u) => u.includes('retry=1'))).toBe(true)
+    expect(activeDeck.src).toContain('_r=')
+    expect(activeDeck.src).not.toContain('retry=1')
     expect(onNext).not.toHaveBeenCalled()
   })
 
@@ -924,9 +928,11 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
     vi.useFakeTimers()
     localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
     let infoCalls = 0
+    const seenInfoUrls = []
     vi.stubGlobal('fetch', vi.fn(async (url) => {
       if (String(url).includes('/api/audio-info/stallRec001')) {
         infoCalls++
+        seenInfoUrls.push(String(url))
         return {
           ok: true,
           status: 200,
@@ -988,7 +994,9 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
       await vi.advanceTimersByTimeAsync(6500)
     })
     expect(infoCalls).toBeGreaterThan(callsBeforeStall)
-    expect(activeDeck.src).toContain('retry=1')
+    expect(seenInfoUrls.some((u) => u.includes('retry=1'))).toBe(true)
+    expect(activeDeck.src).toContain('_r=')
+    expect(activeDeck.src).not.toContain('retry=1')
     expect(onNext).not.toHaveBeenCalled()
   })
 
@@ -1960,7 +1968,8 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
       await vi.advanceTimersByTimeAsync(50)
     })
     expect(activeAudio.src).toContain('http://127.0.0.1:48174/_ub_local/api/audio/natStall001')
-    expect(activeAudio.src).toContain('retry=1')
+    expect(activeAudio.src).toContain('_r=')
+    expect(activeAudio.src).not.toContain('retry=1')
     expect(onNext).not.toHaveBeenCalled()
 
     // Reloaded stream gets a full native 22s window before skipping (still not skipped at 15s)
@@ -1977,5 +1986,381 @@ describe('P0/P1 Playback, PlayerBar, Watch-video, Discovery, Jam, and App fixes'
 
     delete window.Capacitor
     delete window.UpBeatNative
+  })
+
+  it('PlayerBar pausing >8s and resuming does NOT trigger midTrackStall reload or skip on first 250ms tick', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    let infoCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/')) {
+        infoCalls++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/pauseRes01', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const onNext = vi.fn()
+    const track = { video_id: 'pauseRes01', title: 'Pause Resume', artist: 'Artist', duration_text: '3:20' }
+    const baseProps = {
+      isDesktop: true,
+      playbackMode: 'app',
+      currentTrack: track,
+      setIsPlaying: vi.fn(),
+      onTogglePlay: vi.fn(),
+      onNext,
+      onPrev: vi.fn(),
+      crossfadeSec: 0
+    }
+
+    const { container, rerender } = render(<PlayerBar {...baseProps} isPlaying={true} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeAudio = Array.from(container.querySelectorAll('audio')).find((a) => a.dataset.vid === 'pauseRes01')
+    expect(activeAudio).toBeTruthy()
+    Object.defineProperty(activeAudio, 'duration', { value: 200, configurable: true })
+    Object.defineProperty(activeAudio, 'currentTime', { value: 45, configurable: true })
+    Object.defineProperty(activeAudio, 'paused', { value: false, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+
+    // Pause for >8 seconds
+    rerender(<PlayerBar {...baseProps} isPlaying={false} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000)
+    })
+
+    const callsBeforeResume = infoCalls
+    activeAudio.load.mockClear()
+
+    // Resume playback and step past the first 250ms watchdog tick
+    rerender(<PlayerBar {...baseProps} isPlaying={true} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500)
+    })
+
+    expect(infoCalls).toBe(callsBeforeResume)
+    expect(activeAudio.load).not.toHaveBeenCalled()
+    expect(onNext).not.toHaveBeenCalled()
+  })
+
+  it('PlayerBar plays final song (upNextTrack=null) past effectiveEndDur - crossfadeSec to onEnded without cutting off early', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/finalSong1', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const onNext = vi.fn()
+    const track = { video_id: 'finalSong1', title: 'Final Song', artist: 'Artist', duration_text: '3:20' }
+    const { container } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={track}
+        upNextTrack={null}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={onNext}
+        onPrev={vi.fn()}
+        crossfadeSec={5}
+      />
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeAudio = Array.from(container.querySelectorAll('audio')).find((a) => a.dataset.vid === 'finalSong1')
+    expect(activeAudio).toBeTruthy()
+    Object.defineProperty(activeAudio, 'duration', { value: 200, configurable: true })
+    Object.defineProperty(activeAudio, 'currentTime', { value: 196, configurable: true })
+    Object.defineProperty(activeAudio, 'paused', { value: false, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600)
+    })
+    expect(onNext).not.toHaveBeenCalled()
+
+    Object.defineProperty(activeAudio, 'currentTime', { value: 200, configurable: true })
+    Object.defineProperty(activeAudio, 'ended', { value: true, configurable: true })
+    fireEvent.ended(activeAudio)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(onNext).toHaveBeenCalledTimes(1)
+  })
+
+  it('PlayerBar quick tap on seek bar does NOT freeze isScrubbingRef and allows timeUpdate to advance slider', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/quickTap01', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const track = { video_id: 'quickTap01', title: 'Quick Tap', artist: 'Artist', duration_text: '3:20' }
+    const { container } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={track}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeAudio = Array.from(container.querySelectorAll('audio')).find((a) => a.dataset.vid === 'quickTap01')
+    expect(activeAudio).toBeTruthy()
+    Object.defineProperty(activeAudio, 'duration', { value: 200, configurable: true })
+    Object.defineProperty(activeAudio, 'currentTime', { value: 30, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+
+    const seekSlider = screen.getByRole('slider', { name: 'Seek' })
+    expect(Number(seekSlider.value)).toBe(30)
+
+    // Synchronous quick tap: pointerDown immediately followed by pointerUp before re-render
+    fireEvent.pointerDown(seekSlider)
+    fireEvent.pointerUp(seekSlider, { target: { value: '30' } })
+
+    // Subsequent playback timeUpdate must continue advancing slider (isScrubbingRef not stuck true)
+    Object.defineProperty(activeAudio, 'currentTime', { value: 35, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    expect(Number(seekSlider.value)).toBe(35)
+  })
+
+  it('PlayerBar resets showVideo when NowPlayingView closes externally so audio resumes cleanly', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/extClose01', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const baseProps = {
+      isDesktop: true,
+      playbackMode: 'app',
+      currentTrack: { video_id: 'extClose01', title: 'Video Close', artist: 'Artist', duration_text: '3:20' },
+      isPlaying: true,
+      setIsPlaying: vi.fn(),
+      onTogglePlay: vi.fn(),
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      setIsNowPlayingOpen: vi.fn(),
+      crossfadeSec: 0
+    }
+
+    const { container, rerender } = render(<PlayerBar {...baseProps} isNowPlayingOpen={true} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeAudio = Array.from(container.querySelectorAll('audio')).find((a) => a.dataset.vid === 'extClose01')
+    expect(activeAudio).toBeTruthy()
+
+    // Enter Watch video mode while NowPlayingView is open
+    fireEvent.click(screen.getByRole('button', { name: 'More options' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Watch video' }))
+
+    activeAudio.play.mockClear()
+
+    // Close NowPlayingView externally (e.g. Back/Esc/Navigation)
+    rerender(<PlayerBar {...baseProps} isNowPlayingOpen={false} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+
+    expect(activeAudio.play).toHaveBeenCalled()
+  })
+
+  it('recoverStreamAtCurrentTime aborts reload cleanly if audioEl.currentTime resumed advancing during async fetch', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    let infoCalls = 0
+    let resolveRecovery
+    const recoveryPending = new Promise((r) => { resolveRecovery = r })
+
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/')) {
+        infoCalls++
+        if (infoCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ url: 'http://localhost:8000/api/audio/recAbort01', duration: 200 })
+          }
+        }
+        await recoveryPending
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/recAbort01?retry=1', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const { container } = render(
+      <PlayerBar
+        isDesktop={true}
+        playbackMode="app"
+        currentTrack={{ video_id: 'recAbort01', title: 'Recover Abort', artist: 'Artist', duration_text: '3:20' }}
+        isPlaying={true}
+        setIsPlaying={vi.fn()}
+        onTogglePlay={vi.fn()}
+        onNext={vi.fn()}
+        onPrev={vi.fn()}
+        crossfadeSec={0}
+      />
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeAudio = Array.from(container.querySelectorAll('audio')).find((a) => a.dataset.vid === 'recAbort01')
+    expect(activeAudio).toBeTruthy()
+    const origSrc = activeAudio.src
+
+    let curTime = 40
+    let pausedVal = false
+    let readyVal = 2
+    Object.defineProperty(activeAudio, 'duration', { value: 200, configurable: true })
+    Object.defineProperty(activeAudio, 'currentTime', {
+      get: () => curTime,
+      set: (v) => { curTime = v },
+      configurable: true
+    })
+    Object.defineProperty(activeAudio, 'paused', { get: () => pausedVal, configurable: true })
+    Object.defineProperty(activeAudio, 'readyState', { get: () => readyVal, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+
+    // Advance 6.5s so midTrackStall triggers recoverStreamAtCurrentTime
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6500)
+    })
+    expect(infoCalls).toBe(2)
+
+    // Playback recovers on its own while recovery fetch is still pending
+    curTime = 42.5
+    pausedVal = false
+    readyVal = 4
+    activeAudio.load.mockClear()
+
+    resolveRecovery()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+
+    // Reload aborted cleanly without touching src or calling load()
+    expect(activeAudio.src).toBe(origSrc)
+    expect(activeAudio.load).not.toHaveBeenCalled()
+  })
+
+  it('PlayerBar syncs setIsPlaying(false) after 500ms on genuine external OS pause instead of force-playing 6s later', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('upbeat_server_url', 'http://localhost:8000')
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (String(url).includes('/api/audio-info/')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ url: 'http://localhost:8000/api/audio/osPause001', duration: 200 })
+        }
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) }
+    }))
+
+    const setIsPlaying = vi.fn()
+    const track = { video_id: 'osPause001', title: 'OS Pause', artist: 'Artist', duration_text: '3:20' }
+    const baseProps = {
+      isDesktop: true,
+      playbackMode: 'app',
+      currentTrack: track,
+      setIsPlaying,
+      onTogglePlay: vi.fn(),
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      crossfadeSec: 0
+    }
+
+    const { container, rerender } = render(<PlayerBar {...baseProps} isPlaying={true} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const activeAudio = Array.from(container.querySelectorAll('audio')).find((a) => a.dataset.vid === 'osPause001')
+    expect(activeAudio).toBeTruthy()
+    let pausedVal = false
+    Object.defineProperty(activeAudio, 'duration', { value: 200, configurable: true })
+    Object.defineProperty(activeAudio, 'currentTime', { value: 50, configurable: true })
+    Object.defineProperty(activeAudio, 'readyState', { value: 4, configurable: true })
+    Object.defineProperty(activeAudio, 'paused', { get: () => pausedVal, configurable: true })
+    fireEvent.timeUpdate(activeAudio)
+
+    setIsPlaying.mockClear()
+    activeAudio.play.mockClear()
+
+    // External OS pause (headphone unplug / AudioFocus loss)
+    pausedVal = true
+    fireEvent.pause(activeAudio)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(setIsPlaying).not.toHaveBeenCalledWith(false)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350)
+    })
+    expect(setIsPlaying).toHaveBeenCalledWith(false)
+
+    // Parent syncs isPlaying=false; waiting 7s must NOT force-play through speakers
+    rerender(<PlayerBar {...baseProps} isPlaying={false} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7000)
+    })
+    expect(activeAudio.play).not.toHaveBeenCalled()
   })
 })

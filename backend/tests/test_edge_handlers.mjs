@@ -728,3 +728,133 @@ test('api/audio preserves 206 status on partial subrange without client Range an
     globalThis.fetch = origFetch
   }
 })
+
+test('api/audio prefers itag 140 over itag 18, keeps body signal active after headers, and skips 403 VISIONOS client via skipClients', async () => {
+  const origFetch = globalThis.fetch
+  const seenPlayerClients = []
+  const seenAudioUrls = []
+  let capturedBodySignal = null
+  let abortedAfterHeaders = false
+
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url)
+    if (u.includes('youtubei/v1/visitor_id')) {
+      return new Response(JSON.stringify({ responseContext: { visitorData: 'CgtEdgeSkipVis01' } }), { status: 200 })
+    }
+    if (u.includes('youtubei/v1/player')) {
+      const parsed = JSON.parse(opts.body)
+      const clientName = parsed?.context?.client?.clientName
+      seenPlayerClients.push(clientName)
+      const exp = Math.floor(Date.now() / 1000) + 3600
+      if (clientName === 'VISIONOS') {
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { lengthSeconds: '210' },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                  contentLength: '900',
+                  url: `https://gv.test/visionos-18?expire=${exp}`
+                }
+              ],
+              adaptiveFormats: [
+                {
+                  itag: 140,
+                  mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                  bitrate: 128000,
+                  contentLength: '12',
+                  url: `https://gv.test/visionos-140?expire=${exp}`
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      if (clientName === 'ANDROID') {
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 })
+      }
+      if (clientName === 'IOS') {
+        return new Response(JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }), { status: 200 })
+      }
+      if (clientName === 'ANDROID_VR') {
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { lengthSeconds: '210' },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                  contentLength: '900',
+                  url: `https://gv.test/vr-18?expire=${exp}`
+                }
+              ],
+              adaptiveFormats: [
+                {
+                  itag: 140,
+                  mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                  bitrate: 128000,
+                  contentLength: '12',
+                  url: `https://gv.test/vr-140?expire=${exp}`
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+    }
+
+    seenAudioUrls.push(u)
+    if (u.includes('visionos-140')) {
+      return new Response('forbidden', { status: 403 })
+    }
+    capturedBodySignal = opts.signal
+    if (capturedBodySignal) {
+      capturedBodySignal.addEventListener('abort', () => {
+        abortedAfterHeaders = true
+      })
+    }
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('EDGE_'))
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode('VR_140'))
+          controller.close()
+        }, 20)
+      }
+    })
+    return new Response(stream, {
+      status: 206,
+      headers: {
+        'Content-Type': 'audio/mp4',
+        'Content-Range': 'bytes 0-10/11',
+        'Content-Length': '11'
+      }
+    })
+  }
+
+  try {
+    const res = await audioHandler(new Request('https://upbeat.local/api/audio/EdgeSkipVr1'))
+    assert.equal(res.status, 200)
+    assert.equal(await res.text(), 'EDGE_VR_140')
+    // Preferred itag 140 over itag 18 on both VISIONOS and ANDROID_VR
+    assert.equal(seenAudioUrls.some((u) => u.includes('-18')), false)
+    assert.equal(seenAudioUrls.length, 2)
+    assert.match(seenAudioUrls[0], /visionos-140/)
+    assert.match(seenAudioUrls[1], /vr-140/)
+    // Skipped failing VISIONOS client via skipClients on retry and advanced through to ANDROID_VR
+    assert.deepEqual(seenPlayerClients, ['VISIONOS', 'ANDROID', 'IOS', 'ANDROID_VR'])
+    // Header timeout signal must not abort body streaming after headers resolve
+    assert.ok(capturedBodySignal)
+    assert.equal(capturedBodySignal.aborted, false)
+    assert.equal(abortedAfterHeaders, false)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

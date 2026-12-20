@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -25,15 +26,19 @@ public class MainActivity extends BridgeActivity {
     private static class CarActionItem {
         final String action;
         final String payload;
+        final long createdAtMs;
         CarActionItem(String action, String payload) {
             this.action = action;
             this.payload = payload;
+            this.createdAtMs = SystemClock.elapsedRealtime();
         }
     }
-    private static final java.util.concurrent.ConcurrentLinkedQueue<CarActionItem> sPendingActionsQueue =
-        new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.ConcurrentLinkedDeque<CarActionItem> sPendingActionsQueue =
+        new java.util.concurrent.ConcurrentLinkedDeque<>();
     private static final java.util.concurrent.ConcurrentLinkedQueue<String> sPendingDeepLinksQueue =
         new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.atomic.AtomicBoolean mDeliveringCarActions =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     private final Handler mHandler = new Handler(Looper.getMainLooper());
 
     @Override
@@ -208,8 +213,25 @@ public class MainActivity extends BridgeActivity {
 
         final WebView wv = this.bridge.getWebView();
         wv.post(() -> {
-            if (sPendingActionsQueue.isEmpty()) return;
-            final java.util.List<CarActionItem> batch = new java.util.ArrayList<>(sPendingActionsQueue);
+            if (!mDeliveringCarActions.compareAndSet(false, true)) return;
+            final java.util.List<CarActionItem> batch = new java.util.ArrayList<>();
+            long nowMs = SystemClock.elapsedRealtime();
+            CarActionItem polled;
+            while ((polled = sPendingActionsQueue.poll()) != null) {
+                if (("pause".equals(polled.action) || "play".equals(polled.action))
+                    && (nowMs - polled.createdAtMs) > 4000L) {
+                    continue;
+                }
+                batch.add(polled);
+            }
+            if (batch.isEmpty()) {
+                mDeliveringCarActions.set(false);
+                if (!sPendingActionsQueue.isEmpty()) {
+                    tryDeliverPendingCarAction(0);
+                }
+                return;
+            }
+
             StringBuilder sb = new StringBuilder();
             sb.append("(function() {");
             sb.append("  if (typeof window.onUpBeatCarAction !== 'function') return 'retry';");
@@ -221,16 +243,42 @@ public class MainActivity extends BridgeActivity {
             sb.append("  return 'ok';");
             sb.append("})();");
 
-            wv.evaluateJavascript(sb.toString(), value -> {
-                if (value != null && value.contains("ok")) {
-                    sPendingActionsQueue.removeAll(batch);
-                } else {
-                    if (attempt < 100) {
+            try {
+                wv.evaluateJavascript(sb.toString(), value -> {
+                    boolean delivered = value != null && value.contains("ok");
+                    if (!delivered) {
+                        requeueCarActionBatch(batch);
+                    }
+                    mDeliveringCarActions.set(false);
+                    if (delivered) {
+                        if (!sPendingActionsQueue.isEmpty()) {
+                            tryDeliverPendingCarAction(0);
+                        }
+                    } else if (attempt < 100 && !sPendingActionsQueue.isEmpty()) {
                         mHandler.postDelayed(() -> tryDeliverPendingCarAction(attempt + 1), 350);
                     }
+                });
+            } catch (Throwable t) {
+                requeueCarActionBatch(batch);
+                mDeliveringCarActions.set(false);
+                if (attempt < 100 && !sPendingActionsQueue.isEmpty()) {
+                    mHandler.postDelayed(() -> tryDeliverPendingCarAction(attempt + 1), 350);
                 }
-            });
+            }
         });
+    }
+
+    /** Re-queues an undelivered batch at the front in reverse order to preserve FIFO ordering. */
+    private static void requeueCarActionBatch(java.util.List<CarActionItem> batch) {
+        long retryNowMs = SystemClock.elapsedRealtime();
+        for (int i = batch.size() - 1; i >= 0; i--) {
+            CarActionItem item = batch.get(i);
+            if (("pause".equals(item.action) || "play".equals(item.action))
+                && (retryNowMs - item.createdAtMs) > 4000L) {
+                continue;
+            }
+            sPendingActionsQueue.addFirst(item);
+        }
     }
 
     @Override

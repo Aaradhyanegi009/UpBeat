@@ -541,6 +541,105 @@ class TestCuratorAndYt(unittest.TestCase):
                 offline_mod._MATERIALIZE_LOCKS.clear()
                 offline_mod._MATERIALIZE_LOCKS.update(saved)
 
+    def test_fast_innertube_audio_prefers_itag_140_over_itag_18_and_supports_android_vr_fallback(self):
+        # 1. When both itag 140 and itag 18 pass 3-point probing, itag 140 is preferred
+        resp_both = MagicMock()
+        resp_both.status_code = 200
+        resp_both.json.return_value = {
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"lengthSeconds": "205", "title": "Prefer140", "author": "Tester"},
+            "streamingData": {
+                "formats": [
+                    {
+                        "itag": 18,
+                        "mimeType": 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                        "contentLength": "9000000",
+                        "url": "https://gv.test/prog18",
+                    }
+                ],
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                        "bitrate": 128000,
+                        "contentLength": "3200000",
+                        "url": "https://gv.test/aac140",
+                    }
+                ],
+            },
+        }
+
+        def fake_probe_ok(url, headers=None, stream=True, timeout=4.0):
+            r = MagicMock()
+            r.status_code = 206
+            if url.endswith("vr-aac140"):
+                total = "3400000"
+            elif url.endswith("vr-prog18"):
+                total = "8000000"
+            elif url.endswith("prog18"):
+                total = "9000000"
+            else:
+                total = "3200000"
+            r.headers = {"Content-Range": f"bytes 0-0/{total}"}
+            return r
+
+        with patch.object(ic, "_get_visitor_data", return_value="visitor-ok"), patch.object(
+            ic._SESSION, "post", return_value=resp_both
+        ), patch.object(ic._SESSION, "get", side_effect=fake_probe_ok):
+            out1 = ic._fast_innertube_audio("dQw4w9WgXcQ")
+
+        self.assertIsNotNone(out1)
+        self.assertEqual(out1["url"], "https://gv.test/aac140")
+        self.assertEqual(out1["clen"], 3200000)
+        self.assertEqual(out1["mime"], "audio/mp4")
+
+        # 2. When VISIONOS fails, ANDROID_VR resolves cleanly
+        seen_clients = []
+
+        def fake_post_fallback(url, json=None, headers=None, timeout=4.0):
+            client_name = ((json or {}).get("context") or {}).get("client", {}).get("clientName")
+            seen_clients.append(client_name)
+            resp = MagicMock()
+            if client_name == "VISIONOS":
+                resp.status_code = 403
+                return resp
+            resp.status_code = 200
+            resp.json.return_value = {
+                "playabilityStatus": {"status": "OK"},
+                "videoDetails": {"lengthSeconds": "215", "title": "VRTrack", "author": "VRArtist"},
+                "streamingData": {
+                    "formats": [
+                        {
+                            "itag": 18,
+                            "mimeType": 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                            "contentLength": "8000000",
+                            "url": "https://gv.test/vr-prog18",
+                        }
+                    ],
+                    "adaptiveFormats": [
+                        {
+                            "itag": 140,
+                            "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                            "bitrate": 128000,
+                            "contentLength": "3400000",
+                            "url": "https://gv.test/vr-aac140",
+                        }
+                    ],
+                },
+            }
+            return resp
+
+        with patch.object(ic, "_get_visitor_data", return_value="visitor-ok"), patch.object(
+            ic._SESSION, "post", side_effect=fake_post_fallback
+        ), patch.object(ic._SESSION, "get", side_effect=fake_probe_ok):
+            out2 = ic._fast_innertube_audio("kJQP7kiw5Fk")
+
+        self.assertIsNotNone(out2)
+        self.assertEqual(seen_clients, ["VISIONOS", "ANDROID_VR"])
+        self.assertEqual(out2["url"], "https://gv.test/vr-aac140")
+        self.assertEqual(out2["ua"], ic._ANDROID_VR_UA)
+        self.assertEqual(out2["clen"], 3400000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,16 +35,18 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Local loopback HTTP/1.1 range-caching audio proxy server for UpBeat.
- * Eliminates YouTube throttle/403 mid-song drops by fetching aligned 1 MB windows,
+ * Eliminates YouTube throttle/403 mid-song drops by fetching aligned 512 KB windows,
  * prefetching the next window, and auto-healing expired upstream URLs mid-stream.
  */
 public final class UpBeatLocalAudioServer {
 
-    public static final int CHUNK_SIZE = 1024 * 1024;
-    private static final int MAX_CACHED_WINDOWS = 12;
+    public static final int CHUNK_SIZE = 512 * 1024;
+    private static final int MAX_CACHED_WINDOWS = 16;
+    private static final long RETRY_TOKEN_DEDUP_MS = 4000L;
     private static final int LOCAL_FILE_CHUNK_BYTES = 32 * 1024;
     private static final int[] PREFERRED_PORTS = {48174, 48175, 48176, 48177, 48178, 0};
     private static final long RESOLVED_CACHE_FALLBACK_TTL_MS = 20 * 60 * 1000L;
@@ -173,10 +175,20 @@ public final class UpBeatLocalAudioServer {
     private ThreadPoolExecutor mRequestExecutor = null;
     private ExecutorService mPrefetchExecutor = null;
 
+    private static final class RetryTokenRecord {
+        final String token;
+        final long handledAtMs;
+
+        RetryTokenRecord(String token, long handledAtMs) {
+            this.token = token;
+            this.handledAtMs = handledAtMs;
+        }
+    }
+
     private final Map<String, CachedResolvedEntry> mResolvedCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<ResolvedStream>> mResolveInFlight = new ConcurrentHashMap<>();
     private final Map<String, Object> mWindowLocks = new ConcurrentHashMap<>();
-    private final Map<String, Long> mRecentBypassAtMs = new ConcurrentHashMap<>();
+    private final Map<String, RetryTokenRecord> mLastRetryParam = new ConcurrentHashMap<>();
     private final Set<String> mPrefetchInFlight = ConcurrentHashMap.newKeySet();
 
     private final Map<String, CachedWindow> mWindowCache =
@@ -252,13 +264,14 @@ public final class UpBeatLocalAudioServer {
         mRunning = true;
 
         mRequestExecutor = new ThreadPoolExecutor(
-            2,
             16,
-            60L,
+            32,
+            30L,
             TimeUnit.SECONDS,
-            new LinkedBlockingQueue<>(128),
+            new LinkedBlockingQueue<>(64),
             daemonThreadFactory("upbeat-audio-req-")
         );
+        mRequestExecutor.allowCoreThreadTimeOut(true);
         mPrefetchExecutor = Executors.newFixedThreadPool(
             2,
             daemonThreadFactory("upbeat-audio-prefetch-")
@@ -297,6 +310,7 @@ public final class UpBeatLocalAudioServer {
         mResolvedCache.clear();
         mResolveInFlight.clear();
         mWindowLocks.clear();
+        mLastRetryParam.clear();
         mPrefetchInFlight.clear();
     }
 
@@ -310,6 +324,12 @@ public final class UpBeatLocalAudioServer {
                 if (entry.getKey().startsWith(prefix)) {
                     it.remove();
                 }
+            }
+        }
+        Iterator<String> lockIt = mWindowLocks.keySet().iterator();
+        while (lockIt.hasNext()) {
+            if (lockIt.next().startsWith(prefix)) {
+                lockIt.remove();
             }
         }
         mResolvedCache.remove(vid);
@@ -454,15 +474,20 @@ public final class UpBeatLocalAudioServer {
         String title = params.get("title");
         String artist = params.get("artist");
         long expDur = parseLongSafe(params.get("expected_duration"), 0L);
-        boolean retry = "1".equals(params.get("retry")) || "true".equalsIgnoreCase(params.get("retry"));
+        String retryToken = extractRetryToken(params);
+        boolean retry = !retryToken.isEmpty();
 
         if (retry) {
-            mRecentBypassAtMs.remove(vid);
+            capRetryParamCacheIfNeeded(System.currentTimeMillis());
+            mLastRetryParam.put(vid, new RetryTokenRecord(retryToken, System.currentTimeMillis()));
             evictTrackWindows(vid);
         }
 
         ResolvedStream entry = resolveWithSingleflight(vid, title, artist, expDur, retry);
         if (entry == null || (!entry.isLocal && !isAllowedUpstreamUrl(entry.url))) {
+            if (retry) {
+                mLastRetryParam.remove(vid);
+            }
             sendJsonError(out, "502 Bad Gateway", "stream_unavailable", isHead);
             return;
         }
@@ -508,16 +533,31 @@ public final class UpBeatLocalAudioServer {
         String title = params.get("title");
         String artist = params.get("artist");
         long expDur = parseLongSafe(params.get("expected_duration"), 0L);
-        boolean retryParam = "1".equals(params.get("retry")) || "true".equalsIgnoreCase(params.get("retry"));
-        Long lastBypass = retryParam ? mRecentBypassAtMs.get(vid) : null;
-        boolean effectiveRetry = retryParam && (lastBypass == null || (System.currentTimeMillis() - lastBypass) > 8000L);
-
-        if (effectiveRetry) {
-            evictTrackWindows(vid);
+        String retryToken = extractRetryToken(params);
+        boolean effectiveRetry = false;
+        if (!retryToken.isEmpty()) {
+            final long now = System.currentTimeMillis();
+            capRetryParamCacheIfNeeded(now);
+            final AtomicBoolean shouldBypass = new AtomicBoolean(false);
+            mLastRetryParam.compute(vid, (k, prev) -> {
+                if (prev == null || !retryToken.equals(prev.token) || (now - prev.handledAtMs) >= RETRY_TOKEN_DEDUP_MS) {
+                    shouldBypass.set(true);
+                    return new RetryTokenRecord(retryToken, now);
+                }
+                shouldBypass.set(false);
+                return prev;
+            });
+            effectiveRetry = shouldBypass.get();
+            if (effectiveRetry) {
+                evictTrackWindows(vid);
+            }
         }
 
         ResolvedStream entry = resolveWithSingleflight(vid, title, artist, expDur, effectiveRetry);
         if (entry == null) {
+            if (effectiveRetry) {
+                mLastRetryParam.remove(vid);
+            }
             sendJsonError(out, "502 Bad Gateway", "stream_unavailable", isHead);
             return;
         }
@@ -626,7 +666,9 @@ public final class UpBeatLocalAudioServer {
 
             byte[] winData = getCachedWindow(vid, winIdx, activeEntry.url);
             if (winData == null) {
-                WindowFetchResult res = fetchAndCacheWindow(vid, winIdx, winStart, winEnd, expectedWinLen, activeEntry);
+                WindowFetchResult res = fetchAndCacheWindow(
+                    vid, winIdx, winStart, winEnd, expectedWinLen, streamTotal, activeEntry
+                );
                 if (res.data != null) {
                     winData = res.data;
                 } else if (!healedThisRequest && mBridge != null) {
@@ -635,6 +677,9 @@ public final class UpBeatLocalAudioServer {
                     mBridge.invalidateStream(vid);
                     ResolvedStream fresh = resolveWithSingleflight(vid, title, artist, expDur, true);
                     if (fresh != null && !fresh.isLocal && isAllowedUpstreamUrl(fresh.url)) {
+                        if (fresh.contentLength > 0L && fresh.contentLength != total) {
+                            break;
+                        }
                         activeEntry = fresh;
                         streamTotal = (activeEntry.contentLength > 0L)
                             ? Math.min(total, activeEntry.contentLength)
@@ -646,7 +691,7 @@ public final class UpBeatLocalAudioServer {
                         }
                         winEnd = retryWinEnd;
                         WindowFetchResult retryRes = fetchAndCacheWindow(
-                            vid, winIdx, winStart, retryWinEnd, retryExpected, activeEntry
+                            vid, winIdx, winStart, retryWinEnd, retryExpected, streamTotal, activeEntry
                         );
                         winData = retryRes.data;
                     }
@@ -804,7 +849,26 @@ public final class UpBeatLocalAudioServer {
                 long total = parseContentRangeTotal(contentRange);
                 conn.disconnect();
                 conn = null;
-                return new ProbeOutcome(false, total, null, code);
+                if (total > 0L) {
+                    return new ProbeOutcome(false, total, null, code);
+                }
+                conn = openUpstreamGetWithRedirects(entry.url, entry.userAgent, null);
+                if (conn == null) {
+                    return null;
+                }
+                int fullCode = conn.getResponseCode();
+                if (fullCode == HttpURLConnection.HTTP_OK) {
+                    HttpURLConnection passthrough = conn;
+                    conn = null;
+                    return new ProbeOutcome(true, -1L, passthrough, fullCode);
+                }
+                if (fullCode == 206) {
+                    long fullTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                    conn.disconnect();
+                    conn = null;
+                    return new ProbeOutcome(false, fullTotal, null, fullCode);
+                }
+                return new ProbeOutcome(false, -1L, null, fullCode);
             }
             if (code == HttpURLConnection.HTTP_OK) {
                 HttpURLConnection passthrough = conn;
@@ -831,12 +895,22 @@ public final class UpBeatLocalAudioServer {
         return null;
     }
 
+    private void capRetryParamCacheIfNeeded(long nowMs) {
+        if (mLastRetryParam.size() > 128) {
+            mLastRetryParam.entrySet().removeIf(e -> (nowMs - e.getValue().handledAtMs) >= RETRY_TOKEN_DEDUP_MS);
+            if (mLastRetryParam.size() > 128) {
+                mLastRetryParam.clear();
+            }
+        }
+    }
+
     private WindowFetchResult fetchAndCacheWindow(
         String vid,
         int winIdx,
         long winStart,
         long winEnd,
         int expectedWinLen,
+        long committedTotal,
         ResolvedStream entry
     ) {
         String winKey = vid + ":" + winIdx;
@@ -847,49 +921,58 @@ public final class UpBeatLocalAudioServer {
                 return new WindowFetchResult(existing);
             }
 
-            HttpURLConnection conn = null;
-            try {
-                String rangeVal = "bytes=" + winStart + "-" + winEnd;
-                conn = openUpstreamGetWithRedirects(entry.url, entry.userAgent, rangeVal);
-                if (conn == null) {
-                    return new WindowFetchResult(null);
-                }
+            for (int attempt = 0; attempt < 2; attempt++) {
+                HttpURLConnection conn = null;
+                try {
+                    String rangeVal = "bytes=" + winStart + "-" + winEnd;
+                    conn = openUpstreamGetWithRedirects(entry.url, entry.userAgent, rangeVal);
+                    if (conn == null) {
+                        return new WindowFetchResult(null);
+                    }
 
-                int code = conn.getResponseCode();
-                if (code >= 400) {
-                    return new WindowFetchResult(null);
-                }
-                if (code != 206 && !(code == HttpURLConnection.HTTP_OK && winStart == 0L)) {
-                    return new WindowFetchResult(null);
-                }
-
-                byte[] buf = new byte[expectedWinLen];
-                int readTotal = 0;
-                try (InputStream is = conn.getInputStream()) {
-                    while (readTotal < expectedWinLen) {
-                        int n = is.read(buf, readTotal, expectedWinLen - readTotal);
-                        if (n == -1) {
-                            break;
+                    int code = conn.getResponseCode();
+                    if (code >= 400) {
+                        return new WindowFetchResult(null);
+                    }
+                    if (code != 206 && !(code == HttpURLConnection.HTTP_OK && winStart == 0L)) {
+                        return new WindowFetchResult(null);
+                    }
+                    if (code == 206 && committedTotal > 0L) {
+                        long parsedTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                        if (parsedTotal > 0L && parsedTotal != committedTotal) {
+                            return new WindowFetchResult(null);
                         }
-                        readTotal += n;
+                    }
+
+                    byte[] buf = new byte[expectedWinLen];
+                    int readTotal = 0;
+                    try (InputStream is = conn.getInputStream()) {
+                        while (readTotal < expectedWinLen) {
+                            int n = is.read(buf, readTotal, expectedWinLen - readTotal);
+                            if (n == -1) {
+                                break;
+                            }
+                            readTotal += n;
+                        }
+                    }
+
+                    if (readTotal < expectedWinLen) {
+                        continue;
+                    }
+
+                    mWindowCache.put(winKey, new CachedWindow(entry.url, buf));
+                    return new WindowFetchResult(buf);
+                } catch (IOException e) {
+                    // Retry transient I/O errors up to attempt < 2
+                } finally {
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Exception ignored) {}
                     }
                 }
-
-                if (readTotal < expectedWinLen) {
-                    return new WindowFetchResult(null);
-                }
-
-                mWindowCache.put(winKey, new CachedWindow(entry.url, buf));
-                return new WindowFetchResult(buf);
-            } catch (IOException e) {
-                return new WindowFetchResult(null);
-            } finally {
-                if (conn != null) {
-                    try {
-                        conn.disconnect();
-                    } catch (Exception ignored) {}
-                }
             }
+            return new WindowFetchResult(null);
         }
     }
 
@@ -923,7 +1006,7 @@ public final class UpBeatLocalAudioServer {
                     long winEnd = Math.min(total - 1L, winStart + CHUNK_SIZE - 1L);
                     int expectedLen = (int) (winEnd - winStart + 1L);
                     if (expectedLen > 0) {
-                        fetchAndCacheWindow(vid, nextWinIdx, winStart, winEnd, expectedLen, entry);
+                        fetchAndCacheWindow(vid, nextWinIdx, winStart, winEnd, expectedLen, total, entry);
                     }
                 } finally {
                     mPrefetchInFlight.remove(winKey);
@@ -1014,7 +1097,7 @@ public final class UpBeatLocalAudioServer {
             }
         }
 
-        String sfKey = bypassCache ? (vid + ":bypass") : vid;
+        final String sfKey = vid + (bypassCache ? ":bypass" : ":normal");
         CompletableFuture<ResolvedStream> created = new CompletableFuture<>();
         CompletableFuture<ResolvedStream> existing = mResolveInFlight.putIfAbsent(sfKey, created);
         if (existing != null) {
@@ -1029,9 +1112,6 @@ public final class UpBeatLocalAudioServer {
             ResolvedStream resolved = bridge.resolveStream(vid, title, artist, expectedDurationSec, bypassCache);
             if (resolved != null && !resolved.isExpired()) {
                 mResolvedCache.put(vid, new CachedResolvedEntry(resolved));
-                if (bypassCache) {
-                    mRecentBypassAtMs.put(vid, System.currentTimeMillis());
-                }
             }
             created.complete(resolved);
             return resolved;
@@ -1152,6 +1232,16 @@ public final class UpBeatLocalAudioServer {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    private static String extractRetryToken(Map<String, String> params) {
+        String raw = params.get("retry");
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "0".equals(trimmed) || "false".equalsIgnoreCase(trimmed)) {
+            return "";
+        }
+        return trimmed;
     }
 
     private static Map<String, String> parseQueryParams(String rawQuery) {

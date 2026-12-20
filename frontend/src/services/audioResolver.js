@@ -124,9 +124,11 @@ export function getCachedAudioSource(videoId) {
 }
 
 /** Clears cached stream URL, visitor/in-flight state for a videoId (e.g. after 403/premature EOF). */
-export function invalidateCachedAudioSource(videoId) {
-  cachedVisitorData = ''
-  cachedVisitorExpiresAt = 0
+export function invalidateCachedAudioSource(videoId, options = {}) {
+  if (options?.clearVisitorData) {
+    cachedVisitorData = ''
+    cachedVisitorExpiresAt = 0
+  }
   if (!videoId || typeof videoId !== 'string') return
   streamEpoch.set(videoId, (streamEpoch.get(videoId) || 0) + 1)
   streamCache.delete(videoId)
@@ -202,10 +204,14 @@ function pickCandidateAudioFormats(streamingData = {}) {
       const aIsHe = (a.mimeType || '').includes('mp4a.40.5') || a.itag === 139 || a.itag === 599
       const bIsHe = (b.mimeType || '').includes('mp4a.40.5') || b.itag === 139 || b.itag === 599
       if (aIsHe !== bIsHe) return aIsHe ? 1 : -1
+      if ((a.itag === 140) !== (b.itag === 140)) return a.itag === 140 ? -1 : 1
+      const aIsAacLc = a.itag === 140 || (a.mimeType || '').includes('mp4a.40.2')
+      const bIsAacLc = b.itag === 140 || (b.mimeType || '').includes('mp4a.40.2')
+      if (aIsAacLc !== bIsAacLc) return aIsAacLc ? -1 : 1
       return Number(b.bitrate || 0) - Number(a.bitrate || 0)
     })
 
-  return [...prog18, ...progOther, ...adaptiveM4a]
+  return [...adaptiveM4a, ...prog18, ...progOther]
 }
 
 async function probeStreamUrlNative(url, ua) {
@@ -530,7 +536,8 @@ export async function getAudioSource(videoId, track = null, options = {}) {
     const audioApiBase = getAudioBackendApiBase()
     if (audioApiBase) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-      const timer = controller ? setTimeout(() => controller.abort(), 9000) : null
+      const timeoutMs = audioApiBase.startsWith('http://127.0.0.1:') ? 15000 : 9000
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
       try {
         const qParams = new URLSearchParams()
         if (track?.title) qParams.set('title', track.title)
@@ -548,7 +555,8 @@ export async function getAudioSource(videoId, track = null, options = {}) {
           const info = await resp.json()
           const resolvedId = info?.video_id || info?.resolved_video_id || videoId
           const audioQuery = new URLSearchParams(qParams)
-          if (bypassCache) audioQuery.set('retry', '1')
+          audioQuery.delete('retry')
+          if (bypassCache) audioQuery.set('_r', String(Date.now()))
           const audioQs = audioQuery.toString() ? `?${audioQuery.toString()}` : ''
           const entry = {
             url: `${audioApiBase}/audio/${videoId}${audioQs}`,

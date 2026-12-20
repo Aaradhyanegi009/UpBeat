@@ -265,7 +265,8 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     private volatile boolean mUsingStandalonePlayer = false;
     private volatile long mLastStandaloneStartTime = 0L;
     private volatile int mPlaybackGeneration = 0;
-    private volatile int mLastRetriedPlaybackGen = 0;
+    private int mLastRetriedPlaybackGen = 0;
+    private int mInTrackRetryCount = 0;
     private volatile CarTrack mCurrentCarTrack = null;
     private final Object mPlaybackRetryLock = new Object();
     private volatile boolean mResumeOnFocusGain = false;
@@ -289,21 +290,22 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         public final String userAgent;
         final long contentLength;
         final long expiresAtMs;
+        final String mimeType;
 
         StreamCacheEntry(String url, long durationSec) {
-            this(url, url, "", durationSec, false, YT_ANDROID_UA, -1L, computeExpiresAtMs(url));
+            this(url, url, "", durationSec, false, YT_ANDROID_UA, -1L, computeExpiresAtMs(url), "audio/mp4");
         }
 
         StreamCacheEntry(String url, String audioCacheUrl, String resolvedVideoId, long durationSec, boolean isLocal) {
-            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, YT_ANDROID_UA, -1L, computeExpiresAtMs(url));
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, YT_ANDROID_UA, -1L, computeExpiresAtMs(url), "audio/mp4");
         }
 
         StreamCacheEntry(String url, String audioCacheUrl, String resolvedVideoId, long durationSec, boolean isLocal, String userAgent) {
-            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, -1L, computeExpiresAtMs(url));
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, -1L, computeExpiresAtMs(url), "audio/mp4");
         }
 
         StreamCacheEntry(String url, String audioCacheUrl, String resolvedVideoId, long durationSec, boolean isLocal, String userAgent, long contentLength) {
-            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, contentLength, computeExpiresAtMs(url));
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, contentLength, computeExpiresAtMs(url), "audio/mp4");
         }
 
         StreamCacheEntry(
@@ -316,6 +318,20 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             long contentLength,
             long expiresAtMs
         ) {
+            this(url, audioCacheUrl, resolvedVideoId, durationSec, isLocal, userAgent, contentLength, expiresAtMs, "audio/mp4");
+        }
+
+        StreamCacheEntry(
+            String url,
+            String audioCacheUrl,
+            String resolvedVideoId,
+            long durationSec,
+            boolean isLocal,
+            String userAgent,
+            long contentLength,
+            long expiresAtMs,
+            String mimeType
+        ) {
             this.url = url;
             this.audioCacheUrl = audioCacheUrl != null ? audioCacheUrl : "";
             this.resolvedVideoId = resolvedVideoId != null ? resolvedVideoId : "";
@@ -325,6 +341,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             this.userAgent = (userAgent != null && !userAgent.trim().isEmpty()) ? userAgent.trim() : YT_ANDROID_UA;
             this.contentLength = contentLength;
             this.expiresAtMs = expiresAtMs;
+            this.mimeType = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "audio/mp4";
         }
 
         boolean isExpired() {
@@ -386,7 +403,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                 entry.url,
                 entry.userAgent,
                 entry.resolvedVideoId,
-                "audio/mp4",
+                entry.mimeType,
                 entry.durationSec,
                 entry.contentLength,
                 entry.expiresAtMs,
@@ -434,6 +451,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     private WifiManager.WifiLock wifiLock;
 
     private volatile boolean isCurrentlyPlaying = false;
+    private volatile boolean mIsForeground = false;
     private volatile long lastUserActionTime = 0;
     private volatile boolean lastUserActionWasPause = false;
 
@@ -1026,14 +1044,26 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                         .build();
                 }
                 int res = mAudioManager.requestAudioFocus(mAudioFocusRequest);
-                return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    return true;
+                }
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                    mResumeOnFocusGain = true;
+                }
+                return false;
             } else {
                 int res = mAudioManager.requestAudioFocus(
                     mAudioFocusChangeListener,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN
                 );
-                return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    return true;
+                }
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                    mResumeOnFocusGain = true;
+                }
+                return false;
             }
         } catch (Exception e) {
             return true;
@@ -1489,7 +1519,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         final boolean isLocalFile = entry.isLocal || streamUrl.startsWith("file://") || streamUrl.startsWith("/");
         try {
             releaseStandalonePlayer();
-            requestAudioFocus();
+            final boolean initialFocusGranted = requestAudioFocus();
             mStandalonePrepared = false;
             mPendingSeekMs = resumeSeekMs > 1500 ? resumeSeekMs : 0;
 
@@ -1546,14 +1576,23 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                         startPos = 0;
                     }
                 }
-                player.start();
-                isCurrentlyPlaying = true;
-                currentPositionMs = Math.max(0, startPos);
-                applyMediaMetadata();
-                updatePlaybackState(PlaybackStateCompat.STATE_PLAYING, currentPositionMs, true);
-                notifyNotification();
-                mMainHandler.removeCallbacks(mProgressTicker);
-                mMainHandler.postDelayed(mProgressTicker, 1000);
+                if (initialFocusGranted || requestAudioFocus()) {
+                    player.start();
+                    isCurrentlyPlaying = true;
+                    currentPositionMs = Math.max(0, startPos);
+                    applyMediaMetadata();
+                    updatePlaybackState(PlaybackStateCompat.STATE_PLAYING, currentPositionMs, true);
+                    notifyNotification();
+                    mMainHandler.removeCallbacks(mProgressTicker);
+                    mMainHandler.postDelayed(mProgressTicker, 1000);
+                } else {
+                    isCurrentlyPlaying = false;
+                    currentPositionMs = Math.max(0, startPos);
+                    releaseLocks();
+                    applyMediaMetadata();
+                    updatePlaybackState(PlaybackStateCompat.STATE_PAUSED, currentPositionMs, false);
+                    notifyNotification();
+                }
 
                 if (isLocalFile && isValidVideoId(trackVideoId)) {
                     touchCachedAudioFile(trackVideoId);
@@ -1562,6 +1601,16 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
 
             mp.setOnCompletionListener(player -> {
                 if (gen != mPlaybackGeneration) return;
+                long posMs = currentPositionMs;
+                try {
+                    posMs = Math.max(posMs, player.getCurrentPosition());
+                } catch (Exception ignored) {}
+                if (currentDurationMs > 60000L && posMs > 3000L && posMs < currentDurationMs - 15000L) {
+                    currentPositionMs = posMs;
+                    if (tryInTrackBypassCacheRetry(entry, track, trackVideoId, gen)) {
+                        return;
+                    }
+                }
                 if ("one".equals(mRepeatMode)) {
                     try {
                         player.seekTo(0);
@@ -1581,6 +1630,30 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                     }
                 }
                 playNextInCarQueue(true);
+            });
+
+            mp.setOnInfoListener((player, what, extra) -> {
+                if (gen != mPlaybackGeneration) return false;
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                    long pos = currentPositionMs;
+                    try {
+                        pos = Math.max(pos, player.getCurrentPosition());
+                    } catch (Exception ignored) {}
+                    currentPositionMs = pos;
+                    updatePlaybackState(PlaybackStateCompat.STATE_BUFFERING, pos, isCurrentlyPlaying);
+                } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                    long pos = currentPositionMs;
+                    try {
+                        pos = Math.max(pos, player.getCurrentPosition());
+                    } catch (Exception ignored) {}
+                    currentPositionMs = pos;
+                    updatePlaybackState(
+                        isCurrentlyPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
+                        pos,
+                        isCurrentlyPlaying
+                    );
+                }
+                return false;
             });
 
             mp.setOnErrorListener((player, what, extra) -> {
@@ -1611,10 +1684,17 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
 
     private boolean claimInTrackRetry(int gen) {
         synchronized (mPlaybackRetryLock) {
-            if (gen != mPlaybackGeneration || mLastRetriedPlaybackGen == gen) {
+            if (gen != mPlaybackGeneration) {
                 return false;
             }
-            mLastRetriedPlaybackGen = gen;
+            if (mLastRetriedPlaybackGen != gen) {
+                mLastRetriedPlaybackGen = gen;
+                mInTrackRetryCount = 0;
+            }
+            if (mInTrackRetryCount >= 2) {
+                return false;
+            }
+            mInTrackRetryCount++;
             return true;
         }
     }
@@ -1722,7 +1802,13 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
 
         if (mUsingStandalonePlayer && mStandalonePlayer != null && mStandalonePrepared) {
             try {
-                requestAudioFocus();
+                if (!requestAudioFocus()) {
+                    isCurrentlyPlaying = false;
+                    releaseLocks();
+                    updatePlaybackState(PlaybackStateCompat.STATE_PAUSED, currentPositionMs, false);
+                    notifyNotification();
+                    return;
+                }
                 mStandalonePlayer.start();
                 currentPositionMs = mStandalonePlayer.getCurrentPosition();
                 updatePlaybackState(PlaybackStateCompat.STATE_PLAYING, currentPositionMs, true);
@@ -2228,7 +2314,8 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                         false,
                         saavnEntry.userAgent,
                         saavnEntry.contentLength,
-                        saavnEntry.expiresAtMs
+                        saavnEntry.expiresAtMs,
+                        saavnEntry.mimeType
                     );
                     putStreamCacheEntry(vid, saavnEntry);
                 }
@@ -2630,9 +2717,9 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         });
 
         List<FormatCandidate> ordered = new ArrayList<>();
+        ordered.addAll(nonHeAacAudio);
         ordered.addAll(prog18);
         ordered.addAll(progOtherMp4);
-        ordered.addAll(nonHeAacAudio);
         ordered.addAll(fallbackAudioMp4);
         ordered.addAll(progOtherNonMp4);
 
@@ -2659,6 +2746,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         }
 
         long finalDurationSec = durationSec > 0 ? durationSec : verifiedPrimary.approxDurationSec;
+        String resolvedMimeType = verifiedPrimary.mimeLower.contains("webm") ? "audio/webm" : "audio/mp4";
         return new StreamCacheEntry(
             verifiedPrimary.url,
             cacheUrl,
@@ -2666,7 +2754,9 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             finalDurationSec,
             false,
             streamUserAgent,
-            verifiedContentLength
+            verifiedContentLength,
+            StreamCacheEntry.computeExpiresAtMs(verifiedPrimary.url),
+            resolvedMimeType
         );
     }
 
@@ -2945,7 +3035,18 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                     long probedLen = probeStreamFullRange(candUrl, VISIONOS_UA);
                     if (probedLen >= 0L) {
                         long finalDur = sDur > 0 ? sDur : expectedDurationSec;
-                        return new StreamCacheEntry(candUrl, candUrl, "", finalDur, false, VISIONOS_UA, probedLen);
+                        String saavnMime = candUrl.toLowerCase(Locale.ROOT).contains(".mp3") ? "audio/mpeg" : "audio/mp4";
+                        return new StreamCacheEntry(
+                            candUrl,
+                            candUrl,
+                            "",
+                            finalDur,
+                            false,
+                            VISIONOS_UA,
+                            probedLen,
+                            StreamCacheEntry.computeExpiresAtMs(candUrl),
+                            saavnMime
+                        );
                     }
                 }
             }
@@ -4150,6 +4251,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
                 } else {
                     stopForeground(true);
                 }
+                mIsForeground = false;
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -4166,6 +4268,9 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         }
 
         if (isCurrentlyPlaying) {
+            if (!mIsForeground) {
+                ensureForeground(true);
+            }
             acquireLocks();
         } else {
             releaseLocks();
@@ -4185,6 +4290,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
+            mIsForeground = true;
         } catch (Exception ignored) {}
     }
 
@@ -4212,11 +4318,10 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         boolean trackChanged = !cleanTitle.equals(currentTitle)
             || !cleanArtist.equals(currentArtist)
             || (!cleanArt.isEmpty() && !cleanArt.equals(currentArtUrl));
-        boolean playStateChanged = (isCurrentlyPlaying != isPlaying);
         boolean durationChanged = (durationSec > 0 && Math.abs(currentDurationMs - (durationSec * 1000)) > 1500);
 
         long timeSinceUserAction = SystemClock.elapsedRealtime() - lastUserActionTime;
-        if (timeSinceUserAction < 2500) {
+        if (!trackChanged && timeSinceUserAction < 1200) {
             if (lastUserActionWasPause && isPlaying) {
                 isPlaying = false;
             } else if (!lastUserActionWasPause && !isPlaying) {
@@ -4224,7 +4329,10 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
             } else {
                 lastUserActionTime = 0;
             }
+        } else if (trackChanged) {
+            lastUserActionTime = 0;
         }
+        boolean playStateChanged = (isCurrentlyPlaying != isPlaying);
 
         currentTitle = cleanTitle;
         currentArtist = cleanArtist;
@@ -4292,6 +4400,9 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
         }
 
         if (isCurrentlyPlaying) {
+            if (!mIsForeground) {
+                ensureForeground(true);
+            }
             acquireLocks();
         } else {
             releaseLocks();
@@ -4817,6 +4928,7 @@ public class UpBeatMediaService extends MediaBrowserServiceCompat {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        mIsForeground = false;
         releaseStandalonePlayer();
         if (mMediaSession != null) {
             mMediaSession.setActive(false);

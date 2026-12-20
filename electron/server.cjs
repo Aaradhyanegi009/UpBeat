@@ -19,6 +19,8 @@ const ALLOWED_SERVICES = new Set(['music', 'youtube'])
 const MAX_JSON_BODY_BYTES = 1024 * 1024 // 1 MB
 const UPSTREAM_TIMEOUT_MS = 10000 // 10 seconds
 const MAX_STREAM_CACHE_SIZE = 200
+const STREAM_CHUNK_BYTES = 1024 * 1024 // 1 MB bounded Range windows
+const WINDOW_CACHE_MAX_WINDOWS = 12 // 12 MB LRU window cache
 const MAX_LYRICS_CACHE_SIZE = 500
 const LYRICS_CACHE_HIT_TTL_MS = 6 * 60 * 60 * 1000 // 6 hours
 const LYRICS_CACHE_MISS_TTL_MS = 5 * 60 * 1000 // 5 minutes
@@ -108,6 +110,8 @@ const DESKTOP_CHROME_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
 
 const streamCache = new Map()
+const windowCache = new Map() // `${videoId}:${winStart}` -> { streamUrl, data }
+const windowInflight = new Map() // `${videoId}:${winStart}` -> Promise
 let visitorCache = { value: '', ts: 0 }
 const socialMailbox = new Map()
 const socialPresence = new Map()
@@ -205,6 +209,12 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmpPath, filePath)
 }
 
+function shouldBypassStreamCache(searchParams) {
+  const rawRetry = (searchParams.get('retry') || '').trim().toLowerCase()
+  const isRetry = Boolean(rawRetry && rawRetry !== '0' && rawRetry !== 'false')
+  return isRetry || searchParams.get('refresh') === '1'
+}
+
 function isCacheEntryExpired(entry) {
   if (!entry || !entry.streamUrl) return true
   if (Date.now() - entry.ts >= CACHE_TTL_MS) return true
@@ -229,6 +239,77 @@ function setStreamCacheEntry(videoId, entry) {
     streamCache.delete(oldestKey)
   }
   streamCache.set(videoId, entry)
+}
+
+function invalidateWindowCache(videoId) {
+  if (!videoId) return
+  const prefix = `${videoId}:`
+  for (const key of windowCache.keys()) {
+    if (key.startsWith(prefix)) {
+      windowCache.delete(key)
+    }
+  }
+}
+
+function setWindowCacheEntry(key, streamUrl, data) {
+  if (!key || !streamUrl || !data) return
+  if (windowCache.has(key)) {
+    windowCache.delete(key)
+  }
+  while (windowCache.size >= WINDOW_CACHE_MAX_WINDOWS) {
+    const oldestKey = windowCache.keys().next().value
+    if (oldestKey === undefined) break
+    windowCache.delete(oldestKey)
+  }
+  windowCache.set(key, { streamUrl, data })
+}
+
+function parseByteRange(rangeHeader, totalSize) {
+  let start = 0
+  let end = totalSize > 0 ? totalSize - 1 : null
+  if (!rangeHeader) {
+    return { start, end, isPartial: false }
+  }
+  const raw = String(rangeHeader).trim()
+  if (!raw.toLowerCase().startsWith('bytes=')) {
+    throw new Error('Unsupported Range unit')
+  }
+  const spec = raw.slice(6).split(',')[0].trim()
+  const dashIdx = spec.indexOf('-')
+  if (dashIdx === -1) {
+    throw new Error('Malformed byte range')
+  }
+  const startStr = spec.slice(0, dashIdx).trim()
+  const endStr = spec.slice(dashIdx + 1).trim()
+  if (!startStr && !endStr) {
+    throw new Error('Empty byte range')
+  }
+  if (startStr) {
+    if (!/^\d+$/.test(startStr)) throw new Error('Invalid range start')
+    start = Number(startStr)
+    if (endStr) {
+      if (!/^\d+$/.test(endStr)) throw new Error('Invalid range end')
+      end = Number(endStr)
+    }
+  } else {
+    if (!/^\d+$/.test(endStr)) throw new Error('Invalid suffix byte range')
+    const suffix = Number(endStr)
+    if (suffix <= 0) throw new Error('Non-positive suffix byte range')
+    if (totalSize > 0) {
+      start = Math.max(0, totalSize - suffix)
+      end = totalSize - 1
+    } else {
+      return { start: 0, end: null, isPartial: false }
+    }
+  }
+  if (totalSize > 0) {
+    if (start >= totalSize) throw new Error('Range start out of bounds')
+    if (end === null || end >= totalSize) end = totalSize - 1
+  }
+  if (end !== null && end < start) {
+    throw new Error('Range end precedes start')
+  }
+  return { start, end, isPartial: true }
 }
 
 function boundMapSize(map, maxKeys = MAX_SOCIAL_KEYS) {
@@ -369,11 +450,11 @@ function pickBestAudioFormat(adaptiveFormats = [], progressiveFormats = []) {
     .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))
 
   return (
-    progressive.find((f) => f.itag === 18) ||
-    progressive[0] ||
     nonHeM4a.find((f) => f.itag === 140) ||
     nonHeM4a.find((f) => (f.mimeType || '').includes('mp4a.40.2')) ||
     nonHeM4a[0] ||
+    progressive.find((f) => f.itag === 18) ||
+    progressive[0] ||
     adaptive.find((f) => f.itag === 251) ||
     adaptive.find(
       (f) => f.itag !== 139 && f.itag !== 599 && !(f.mimeType || '').includes('mp4a.40.5')
@@ -512,6 +593,8 @@ async function resolveJioSaavnFallback({ videoId, title = '', artist = '', expec
         return {
           streamUrl: bestDl.url,
           userAgent: VISIONOS_UA,
+          clientName: 'JIOSAAVN',
+          isFallbackSource: true,
           mimeType: 'audio/mp4',
           contentLength: null,
           duration: sDur > 0 ? sDur : expDur,
@@ -585,23 +668,26 @@ function buildInnertubeHeaders(req, host, payload, postBody) {
 
 async function resolveStreamUrl(
   videoId,
-  { bypassCache = false, title = '', artist = '', expectedDuration = 0 } = {}
+  { bypassCache = false, skipClients = [], allowFallback = true, title = '', artist = '', expectedDuration = 0 } = {}
 ) {
   if (!videoId || !VIDEO_ID_REGEX.test(videoId)) return null
 
+  const skipSet = new Set(Array.isArray(skipClients) ? skipClients : [])
+
   if (!bypassCache) {
     const cached = streamCache.get(videoId)
-    if (cached && !isCacheEntryExpired(cached)) {
+    if (cached && !isCacheEntryExpired(cached) && !skipSet.has(cached.clientName)) {
       // Refresh LRU position
       streamCache.delete(videoId)
       streamCache.set(videoId, cached)
       return cached
     }
-    if (cached) {
+    if (cached && isCacheEntryExpired(cached)) {
       streamCache.delete(videoId)
     }
   } else {
     streamCache.delete(videoId)
+    invalidateWindowCache(videoId)
     resetVisitorData()
   }
 
@@ -679,6 +765,7 @@ async function resolveStreamUrl(
   }
 
   for (const spec of clients) {
+    if (skipSet.has(spec.client.clientName)) continue
     try {
       let data = await callPlayer(spec, visitorData)
       if (!data) continue
@@ -704,6 +791,7 @@ async function resolveStreamUrl(
         const entry = {
           streamUrl: chosen.url,
           userAgent: spec.userAgent,
+          clientName: spec.client.clientName,
           mimeType: rawMime.includes('mp4') ? 'audio/mp4' : rawMime,
           contentLength: chosen.contentLength ? Number(chosen.contentLength) : null,
           duration:
@@ -718,6 +806,10 @@ async function resolveStreamUrl(
     } catch {
       // Try next player client
     }
+  }
+
+  if (!allowFallback) {
+    return null
   }
 
   const fallback = await resolveJioSaavnFallback({
@@ -756,6 +848,287 @@ function makeContentDisposition(filename) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(clean)}`
 }
 
+async function readBoundedResponseBuffer(resp, maxBytes, truncateOnOverflow = false) {
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value || value.byteLength === 0) continue
+        const buf = Buffer.from(value)
+        if (truncateOnOverflow && maxBytes > 0 && total + buf.length >= maxBytes) {
+          const need = maxBytes - total
+          if (need > 0) {
+            chunks.push(buf.subarray(0, need))
+            total += need
+          }
+          try { await reader.cancel() } catch {}
+          break
+        }
+        chunks.push(buf)
+        total += buf.length
+      }
+    } finally {
+      try { reader.releaseLock() } catch {}
+    }
+    return Buffer.concat(chunks, total)
+  }
+  const ab = await resp.arrayBuffer()
+  const buf = Buffer.from(ab)
+  return truncateOnOverflow && maxBytes > 0 && buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf
+}
+
+function scheduleWindowPrefetch({
+  videoId,
+  nextWin,
+  totalSize,
+  stream,
+  title,
+  artist,
+  expectedDuration
+}) {
+  if (totalSize <= 0 || nextWin < 0 || nextWin >= totalSize) return
+  const nextKey = `${videoId}:${nextWin}`
+  const cached = windowCache.get(nextKey)
+  if (cached && cached.streamUrl === stream.streamUrl) return
+  if (windowInflight.has(nextKey)) return
+  getOrFetchAlignedWindow({
+    videoId,
+    winStart: nextWin,
+    totalSize,
+    stream,
+    title,
+    artist,
+    expectedDuration,
+    prefetchNext: false
+  }).catch(() => {})
+}
+
+async function getOrFetchAlignedWindow({
+  videoId,
+  winStart,
+  totalSize,
+  stream,
+  title = '',
+  artist = '',
+  expectedDuration = 0,
+  prefetchNext = true
+}) {
+  const cacheKey = `${videoId}:${winStart}`
+  const cached = windowCache.get(cacheKey)
+  if (cached && cached.streamUrl === stream.streamUrl) {
+    windowCache.delete(cacheKey)
+    windowCache.set(cacheKey, cached)
+    if (prefetchNext && winStart + STREAM_CHUNK_BYTES < totalSize) {
+      scheduleWindowPrefetch({
+        videoId,
+        nextWin: winStart + STREAM_CHUNK_BYTES,
+        totalSize,
+        stream,
+        title,
+        artist,
+        expectedDuration
+      })
+    }
+    return { data: cached.data, stream, status: 200 }
+  }
+
+  let inflight = windowInflight.get(cacheKey)
+  if (!inflight) {
+    inflight = (async () => {
+      const winEnd = Math.min(winStart + STREAM_CHUNK_BYTES - 1, totalSize - 1)
+      const expectedWinLen = Math.max(0, winEnd - winStart + 1)
+      let curStream = stream
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let handle = null
+        try {
+          handle = await fetchWithTimeout(
+            curStream.streamUrl,
+            {
+              method: 'GET',
+              headers: {
+                'User-Agent': curStream.userAgent || DESKTOP_CHROME_UA,
+                Range: `bytes=${winStart}-${winEnd}`
+              }
+            },
+            UPSTREAM_TIMEOUT_MS,
+            { abortAfterHeaders: true }
+          )
+          const resp = handle.resp
+
+          if (resp.status === 403 || resp.status === 410 || (resp.status === 200 && winStart > 0)) {
+            try { await resp.body?.cancel?.() } catch {}
+            handle.cleanup()
+            if (attempt === 0) {
+              const failedClient = curStream.clientName
+              streamCache.delete(videoId)
+              invalidateWindowCache(videoId)
+              resetVisitorData()
+              const fresh = await resolveStreamUrl(videoId, {
+                bypassCache: true,
+                skipClients: [failedClient].filter(Boolean),
+                allowFallback: winStart === 0,
+                title,
+                artist,
+                expectedDuration
+              })
+              if (!fresh?.streamUrl) {
+                return { data: null, stream: curStream, status: 502 }
+              }
+              if (fresh.contentLength > 0 && totalSize > 0 && Number(fresh.contentLength) !== totalSize) {
+                return { data: null, stream: curStream, status: 502, formatChanged: true }
+              }
+              curStream = fresh
+              continue
+            }
+            streamCache.delete(videoId)
+            invalidateWindowCache(videoId)
+            resetVisitorData()
+            return { data: null, stream: curStream, status: 502 }
+          }
+
+          if (!resp.ok) {
+            try { await resp.body?.cancel?.() } catch {}
+            handle.cleanup()
+            return {
+              data: null,
+              stream: curStream,
+              status: resp.status === 416 ? 416 : resp.status === 404 ? 404 : 502
+            }
+          }
+
+          const cr = resp.status === 206 ? resp.headers.get('content-range') : null
+          if (cr && cr.includes('/')) {
+            const totalPart = cr.split('/').pop().trim()
+            if (/^\d+$/.test(totalPart) && Number(totalPart) !== totalSize) {
+              try { await resp.body?.cancel?.() } catch {}
+              handle.cleanup()
+              return { data: null, stream: curStream, status: 502, formatChanged: true }
+            }
+          }
+
+          const data = await readBoundedResponseBuffer(
+            resp,
+            expectedWinLen,
+            resp.status === 200
+          )
+          handle.cleanup()
+
+          if (data.length === 0 || (expectedWinLen > 0 && data.length < expectedWinLen)) {
+            if (attempt === 0) {
+              const failedClient = curStream.clientName
+              streamCache.delete(videoId)
+              invalidateWindowCache(videoId)
+              resetVisitorData()
+              const fresh = await resolveStreamUrl(videoId, {
+                bypassCache: true,
+                skipClients: [failedClient].filter(Boolean),
+                allowFallback: winStart === 0,
+                title,
+                artist,
+                expectedDuration
+              })
+              if (!fresh?.streamUrl) {
+                return { data: null, stream: curStream, status: 502 }
+              }
+              if (fresh.contentLength > 0 && totalSize > 0 && Number(fresh.contentLength) !== totalSize) {
+                return { data: null, stream: curStream, status: 502, formatChanged: true }
+              }
+              curStream = fresh
+              continue
+            }
+            return { data: null, stream: curStream, status: 502 }
+          }
+
+          setWindowCacheEntry(cacheKey, curStream.streamUrl, data)
+          return { data, stream: curStream, status: 200 }
+        } catch {
+          handle?.cleanup?.()
+          if (attempt === 0) {
+            const failedClient = curStream.clientName
+            streamCache.delete(videoId)
+            invalidateWindowCache(videoId)
+            resetVisitorData()
+            const fresh = await resolveStreamUrl(videoId, {
+              bypassCache: true,
+              skipClients: [failedClient].filter(Boolean),
+              allowFallback: winStart === 0,
+              title,
+              artist,
+              expectedDuration
+            })
+            if (!fresh?.streamUrl) {
+              return { data: null, stream: curStream, status: 502 }
+            }
+            if (fresh.contentLength > 0 && totalSize > 0 && Number(fresh.contentLength) !== totalSize) {
+              return { data: null, stream: curStream, status: 502, formatChanged: true }
+            }
+            curStream = fresh
+            continue
+          }
+          return { data: null, stream: curStream, status: 502 }
+        }
+      }
+      return { data: null, stream: curStream, status: 502 }
+    })().finally(() => {
+      windowInflight.delete(cacheKey)
+    })
+    windowInflight.set(cacheKey, inflight)
+  }
+
+  const result = await inflight
+  if (result?.data && prefetchNext && winStart + STREAM_CHUNK_BYTES < totalSize) {
+    scheduleWindowPrefetch({
+      videoId,
+      nextWin: winStart + STREAM_CHUNK_BYTES,
+      totalSize,
+      stream: result.stream,
+      title,
+      artist,
+      expectedDuration
+    })
+  }
+  return result
+}
+
+function writeBufferWithBackpressure(res, buf, abortSignal) {
+  return new Promise((resolve) => {
+    if (!buf || buf.length === 0) {
+      resolve(true)
+      return
+    }
+    if (abortSignal?.aborted || res.destroyed || res.writableEnded) {
+      resolve(false)
+      return
+    }
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      res.removeListener('drain', onDrain)
+      res.removeListener('close', onClose)
+      res.removeListener('error', onClose)
+      abortSignal?.removeEventListener?.('abort', onClose)
+      resolve(ok)
+    }
+    const onDrain = () => done(true)
+    const onClose = () => done(false)
+    res.once('close', onClose)
+    res.once('error', onClose)
+    abortSignal?.addEventListener?.('abort', onClose, { once: true })
+    const ok = res.write(buf)
+    if (ok) {
+      done(true)
+    } else {
+      res.once('drain', onDrain)
+    }
+  })
+}
+
 async function proxyUpstreamMedia({
   videoId,
   req,
@@ -768,17 +1141,30 @@ async function proxyUpstreamMedia({
   artist = '',
   expectedDuration = 0
 }) {
-  const sendNotFound = (msg) => {
-    if (errorAsJson) sendJson(res, 404, { error: msg })
+  const sendError = (statusCode, msg) => {
+    if (res.headersSent) return
+    if (errorAsJson) sendJson(res, statusCode, { error: msg })
     else {
-      res.writeHead(404, { 'Content-Type': 'text/plain' })
+      res.writeHead(statusCode, { 'Content-Type': 'text/plain' })
       res.end(msg)
     }
   }
 
-  let stream = await resolveStreamUrl(videoId, { bypassCache, title, artist, expectedDuration })
+  let rangeStart = 0
+  if (rangeHeader) {
+    const rm = /^bytes=(\d+)-/i.exec(String(rangeHeader).trim())
+    if (rm) rangeStart = Number(rm[1]) || 0
+  }
+
+  let stream = await resolveStreamUrl(videoId, {
+    bypassCache,
+    allowFallback: rangeStart === 0,
+    title,
+    artist,
+    expectedDuration
+  })
   if (!stream?.streamUrl) {
-    sendNotFound('Stream not found')
+    sendError(rangeStart > 0 ? 502 : 404, 'Stream not found')
     return
   }
 
@@ -792,6 +1178,99 @@ async function proxyUpstreamMedia({
   res.on('close', () => {
     if (!res.writableEnded) abortUpstream()
   })
+
+  const totalSize = Number(stream.contentLength || 0)
+  if (req.method === 'GET' && totalSize > 0) {
+    let parsedRange
+    try {
+      parsedRange = parseByteRange(rangeHeader, totalSize)
+    } catch {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${totalSize}`,
+        'Content-Type': 'text/plain'
+      })
+      res.end('Range Not Satisfiable')
+      return
+    }
+
+    const { start, end, isPartial } = parsedRange
+    const firstWinStart = Math.floor(start / STREAM_CHUNK_BYTES) * STREAM_CHUNK_BYTES
+    const lastWinStart = Math.floor(end / STREAM_CHUNK_BYTES) * STREAM_CHUNK_BYTES
+    const singleWindow = firstWinStart === lastWinStart
+
+    const firstWin = await getOrFetchAlignedWindow({
+      videoId,
+      winStart: firstWinStart,
+      totalSize,
+      stream,
+      title,
+      artist,
+      expectedDuration,
+      prefetchNext: true
+    })
+    if (!firstWin?.data) {
+      sendError(firstWin?.status || 502, 'Upstream audio error')
+      return
+    }
+
+    let curStream = firstWin.stream
+    const resHeaders = {
+      'Content-Type': curStream.mimeType || 'audio/mp4',
+      'Accept-Ranges': 'bytes',
+      ...extraHeaders
+    }
+    if (isPartial) {
+      resHeaders['Content-Range'] = `bytes ${start}-${end}/${totalSize}`
+    }
+    if (singleWindow) {
+      resHeaders['Content-Length'] = String(end - start + 1)
+    }
+
+    res.writeHead(isPartial ? 206 : 200, resHeaders)
+
+    let pos = start
+    while (pos <= end) {
+      if (clientAbortController.signal.aborted || res.destroyed || res.writableEnded) {
+        return
+      }
+      const winStart = Math.floor(pos / STREAM_CHUNK_BYTES) * STREAM_CHUNK_BYTES
+      let winResult = firstWin
+      if (winStart !== firstWinStart) {
+        winResult = await getOrFetchAlignedWindow({
+          videoId,
+          winStart,
+          totalSize,
+          stream: curStream,
+          title,
+          artist,
+          expectedDuration,
+          prefetchNext: true
+        })
+      }
+      if (!winResult?.data || winResult.formatChanged) {
+        res.destroy(new Error('Upstream audio stream interrupted'))
+        return
+      }
+      curStream = winResult.stream
+      const offset = pos - winStart
+      const takeEnd = Math.min(winResult.data.length, end - winStart + 1)
+      if (offset < 0 || takeEnd <= offset) {
+        res.destroy(new Error('Upstream audio window truncated'))
+        return
+      }
+      const slice = winResult.data.subarray(offset, takeEnd)
+      for (let i = 0; i < slice.length; i += 65536) {
+        const chunk = slice.subarray(i, Math.min(i + 65536, slice.length))
+        const ok = await writeBufferWithBackpressure(res, chunk, clientAbortController.signal)
+        if (!ok) return
+      }
+      pos += slice.length
+    }
+    if (!res.writableEnded && !res.destroyed) {
+      res.end()
+    }
+    return
+  }
 
   const openUpstream = async (targetStream) => {
     const upstreamHeaders = { 'User-Agent': targetStream.userAgent || DESKTOP_CHROME_UA }
@@ -816,17 +1295,21 @@ async function proxyUpstreamMedia({
     if (handle.resp.status === 403 || handle.resp.status === 410) {
       try { await handle.resp.body?.cancel?.() } catch {}
       handle.cleanup()
+      const failedClient = stream.clientName
       streamCache.delete(videoId)
+      invalidateWindowCache(videoId)
       resetVisitorData()
 
       stream = await resolveStreamUrl(videoId, {
         bypassCache: true,
+        skipClients: [failedClient].filter(Boolean),
+        allowFallback: rangeStart === 0,
         title,
         artist,
         expectedDuration
       })
       if (!stream?.streamUrl) {
-        sendNotFound('Audio stream expired and could not be refreshed')
+        sendError(rangeStart > 0 ? 502 : 404, 'Audio stream expired and could not be refreshed')
         return
       }
       handle = await openUpstream(stream)
@@ -908,10 +1391,12 @@ async function proxyUpstreamMedia({
 function startServer(options = {}) {
   resetVisitorData()
   streamCache.clear()
+  windowCache.clear()
+  windowInflight.clear()
   const staticDir = path.resolve(options.staticDir || path.join(__dirname, '../frontend/dist'))
   const staticPrefix = staticDir.endsWith(path.sep) ? staticDir : `${staticDir}${path.sep}`
   const userDataDir = options.userDataDir || path.join(__dirname, 'userData')
-  const version = options.version || '1.0.1'
+  const version = options.version || '1.1.2'
 
   if (!fs.existsSync(userDataDir)) {
     try { fs.mkdirSync(userDataDir, { recursive: true }) } catch {}
@@ -1149,9 +1634,7 @@ function startServer(options = {}) {
         return
       }
 
-      const bypassCache =
-        parsedUrl.searchParams.get('retry') === '1' ||
-        parsedUrl.searchParams.get('refresh') === '1'
+      const bypassCache = shouldBypassStreamCache(parsedUrl.searchParams)
       const title = (parsedUrl.searchParams.get('title') || '').trim()
       const artist = (parsedUrl.searchParams.get('artist') || '').trim()
       const expectedDuration =
@@ -1201,9 +1684,7 @@ function startServer(options = {}) {
         return
       }
 
-      const bypassCache =
-        parsedUrl.searchParams.get('retry') === '1' ||
-        parsedUrl.searchParams.get('refresh') === '1'
+      const bypassCache = shouldBypassStreamCache(parsedUrl.searchParams)
       const title = (parsedUrl.searchParams.get('title') || '').trim()
       const artist = (parsedUrl.searchParams.get('artist') || '').trim()
       const expectedDuration =
@@ -1236,9 +1717,7 @@ function startServer(options = {}) {
       const expectedDuration =
         Number(parsedUrl.searchParams.get('expected_duration') || parsedUrl.searchParams.get('duration') || 0) ||
         0
-      const bypassCache =
-        parsedUrl.searchParams.get('retry') === '1' ||
-        parsedUrl.searchParams.get('refresh') === '1'
+      const bypassCache = shouldBypassStreamCache(parsedUrl.searchParams)
       const filename = sanitizeDownloadFilename(rawTitle || 'Track', artist)
 
       await proxyUpstreamMedia({

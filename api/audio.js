@@ -101,11 +101,11 @@ function pickBestAudioFormat(adaptiveFormats = [], progressiveFormats = []) {
     .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))
 
   return (
-    progressive.find((f) => f.itag === 18) ||
-    progressive[0] ||
     nonHeM4a.find((f) => f.itag === 140) ||
     nonHeM4a.find((f) => (f.mimeType || '').includes('mp4a.40.2')) ||
     nonHeM4a[0] ||
+    progressive.find((f) => f.itag === 18) ||
+    progressive[0] ||
     adaptive.find((f) => f.itag === 251) ||
     adaptive.find((f) => f.itag !== 139 && f.itag !== 599 && !(f.mimeType || '').includes('mp4a.40.5')) ||
     adaptive[0] ||
@@ -306,6 +306,8 @@ async function resolveJioSaavnFallback({ videoId, title = '', artist = '', expec
           mimeType: 'audio/mp4',
           contentLength: null,
           approxDurationMs: durSec > 0 ? durSec * 1000 : 0,
+          clientName: 'JIOSAAVN',
+          isFallbackSource: true,
           expiresAt: nowMs + CACHE_TTL_MS,
           ts: nowMs,
         }
@@ -316,11 +318,37 @@ async function resolveJioSaavnFallback({ videoId, title = '', artist = '', expec
   return null
 }
 
+async function fetchWithHeaderTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = new AbortController()
+  const externalSignal = options.signal
+  const onExternalAbort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason)
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Upstream header timeout after ${timeoutMs}ms`))
+  }, timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+}
+
 async function resolveStreamUrl(
   videoId,
-  { bypassCache = false, title = '', artist = '', expectedDuration = 0 } = {}
+  { bypassCache = false, skipClients = [], allowFallback = true, title = '', artist = '', expectedDuration = 0 } = {}
 ) {
   if (!VIDEO_ID_REGEX.test(videoId || '')) return null
+
+  const skipSet = new Set(Array.isArray(skipClients) ? skipClients : [])
 
   if (bypassCache) {
     streamCache.delete(videoId)
@@ -328,7 +356,7 @@ async function resolveStreamUrl(
   } else {
     const now = Date.now()
     const cached = streamCache.get(videoId)
-    if (cached) {
+    if (cached && !skipSet.has(cached.clientName)) {
       const exp = cached.expiresAt || cached.ts + CACHE_TTL_MS
       if (now < exp) {
         return cached
@@ -403,6 +431,7 @@ async function resolveStreamUrl(
   }
 
   for (const spec of clients) {
+    if (skipSet.has(spec.client.clientName)) continue
     try {
       let data = await callPlayer(spec, visitorData)
       if (!data) continue
@@ -430,6 +459,7 @@ async function resolveStreamUrl(
         const entry = {
           streamUrl: chosen.url,
           userAgent: spec.userAgent,
+          clientName: spec.client.clientName,
           mimeType: rawMime.includes('mp4') ? 'audio/mp4' : rawMime,
           contentLength: chosen.contentLength || null,
           approxDurationMs:
@@ -444,6 +474,10 @@ async function resolveStreamUrl(
         return entry
       }
     } catch {}
+  }
+
+  if (!allowFallback) {
+    return null
   }
 
   const fallback = await resolveJioSaavnFallback({
@@ -490,8 +524,10 @@ export default async function handler(req) {
     })
   }
 
+  const rawRetry = (urlObj.searchParams.get('retry') || '').trim().toLowerCase()
+  const isRetry = Boolean(rawRetry && rawRetry !== '0' && rawRetry !== 'false')
   const bypassCache =
-    urlObj.searchParams.get('retry') === '1' ||
+    isRetry ||
     urlObj.searchParams.get('refresh') === '1'
   const resolveOpts = {
     bypassCache,
@@ -521,47 +557,64 @@ export default async function handler(req) {
     })
   }
 
-  let entry = await resolveStreamUrl(videoId, resolveOpts)
+  const clientRange = req.headers.get('range')
+  const hasClientRange = Boolean(clientRange)
+  let rangeStart = 0
+  if (clientRange) {
+    const rm = /^bytes=(\d+)-/i.exec(clientRange.trim())
+    if (rm) rangeStart = Number(rm[1]) || 0
+  }
+  const upstreamRange = req.method === 'HEAD' ? (clientRange || 'bytes=0-1') : (clientRange || 'bytes=0-')
+
+  let entry = await resolveStreamUrl(videoId, { ...resolveOpts, allowFallback: rangeStart === 0 })
 
   if (!entry?.streamUrl) {
     return new Response(req.method === 'HEAD' ? null : JSON.stringify({ error: 'No stream available for track' }), {
-      status: 404,
+      status: rangeStart > 0 ? 502 : 404,
       headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
     })
   }
 
-  const clientRange = req.headers.get('range')
-  const hasClientRange = Boolean(clientRange)
-  const upstreamRange = req.method === 'HEAD' ? (clientRange || 'bytes=0-1') : (clientRange || 'bytes=0-')
-
   try {
-    let upstreamRes = await fetch(entry.streamUrl, {
-      headers: {
-        Range: upstreamRange,
-        'User-Agent': entry.userAgent,
-      },
-      signal: AbortSignal.timeout(10000),
-    })
-
-    // If upstream expired (403/410), invalidate cache & visitorData and re-resolve once
-    if (upstreamRes.status === 403 || upstreamRes.status === 410) {
-      await upstreamRes.body?.cancel?.().catch(() => {})
-      streamCache.delete(videoId)
-      resetVisitorData()
-      entry = await resolveStreamUrl(videoId, { ...resolveOpts, bypassCache: true })
-      if (!entry?.streamUrl) {
-        return new Response(req.method === 'HEAD' ? null : JSON.stringify({ error: 'Stream expired and unavailable' }), {
-          status: 404,
-          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        })
-      }
-      upstreamRes = await fetch(entry.streamUrl, {
+    let upstreamRes = await fetchWithHeaderTimeout(
+      entry.streamUrl,
+      {
         headers: {
           Range: upstreamRange,
           'User-Agent': entry.userAgent,
         },
-        signal: AbortSignal.timeout(10000),
+      },
+      10000
+    )
+
+    // If upstream expired (403/410), invalidate cache & visitorData and re-resolve once skipping failed client
+    if (upstreamRes.status === 403 || upstreamRes.status === 410) {
+      await upstreamRes.body?.cancel?.().catch(() => {})
+      const failedClient = entry.clientName
+      streamCache.delete(videoId)
+      resetVisitorData()
+      entry = await resolveStreamUrl(videoId, {
+        ...resolveOpts,
+        bypassCache: true,
+        skipClients: [failedClient].filter(Boolean),
+        allowFallback: rangeStart === 0,
       })
+      if (!entry?.streamUrl) {
+        return new Response(req.method === 'HEAD' ? null : JSON.stringify({ error: 'Stream expired and unavailable' }), {
+          status: rangeStart > 0 ? 502 : 404,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        })
+      }
+      upstreamRes = await fetchWithHeaderTimeout(
+        entry.streamUrl,
+        {
+          headers: {
+            Range: upstreamRange,
+            'User-Agent': entry.userAgent,
+          },
+        },
+        10000
+      )
     }
 
     if (!upstreamRes.ok) {

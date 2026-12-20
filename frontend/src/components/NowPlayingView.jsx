@@ -162,7 +162,7 @@ function NowPlayingView({
   }, [showVideo])
 
   useEffect(() => {
-    if (!showVideo) {
+    if (!isOpen || !showVideo) {
       clearVideoHandshakeTimer()
       return
     }
@@ -198,7 +198,7 @@ function NowPlayingView({
       window.removeEventListener('message', handleVideoMessage)
       clearVideoHandshakeTimer()
     }
-  }, [showVideo, trackKey])
+  }, [isOpen, showVideo, trackKey])
 
   useEffect(() => {
     if (!vid) {
@@ -240,6 +240,7 @@ function NowPlayingView({
 
     const shouldResume = resumeAudio && (wasPlayingBeforeVideoRef.current || isPlaying)
     wasPlayingBeforeVideoRef.current = false
+    if (setShowVideo) setShowVideo(false)
     // Resume active deck only when exiting video mode with audio resume requested
     if (shouldResume) {
       if (window.UpBeatControls?.forcePlay) {
@@ -248,7 +249,6 @@ function NowPlayingView({
         onTogglePlay?.()
       }
     }
-    if (setShowVideo) setShowVideo(false)
   }
 
   const openFullLyrics = (select = false) => {
@@ -538,7 +538,9 @@ function NowPlayingView({
           onTouchStart={handleScrubStart}
           onChange={handleScrubChange}
           onPointerUp={handleScrubEnd}
+          onPointerCancel={handleScrubEnd}
           onTouchEnd={handleScrubEnd}
+          onTouchCancel={handleScrubEnd}
           onMouseUp={handleScrubEnd}
           disabled={!track}
           aria-label="Seek"
@@ -756,7 +758,8 @@ export default React.memo(NowPlayingView, (prev, next) => {
     return (
       prev.track?.video_id === next.track?.video_id &&
       prev.track?.title === next.track?.title &&
-      prev.resolvedVid === next.resolvedVid
+      prev.resolvedVid === next.resolvedVid &&
+      prev.showVideo === next.showVideo
     )
   }
   return false

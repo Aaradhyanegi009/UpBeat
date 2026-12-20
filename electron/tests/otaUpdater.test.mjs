@@ -85,7 +85,7 @@ test('getCurrentOtaVersion prioritizes CapacitorUpdater.current() and clears mas
   localStorage.setItem('upbeat_ota_version', 'v9.9.9')
 
   const verAfterRollback = await getCurrentOtaVersion()
-  assert.equal(verAfterRollback, 'v1.0.1')
+  assert.equal(verAfterRollback, 'v1.1.2')
   assert.equal(localStorage.getItem('upbeat_ota_version'), null)
 
   capState.currentVersion = 'v8.1.0'
@@ -213,6 +213,8 @@ test('checkOtaUpdate prefers immutable GitHub Releases assets and fails closed o
 })
 
 test('isVersionNewer handles legacy pre-reset epoch transitions accurately', () => {
+  assert.equal(isVersionNewer('v1.1.2', 'v1.0.1'), true)
+  assert.equal(isVersionNewer('v1.1.2', 'v8.0.0'), true)
   assert.equal(isVersionNewer('v1.0.1', 'v8.0.0'), true)
   assert.equal(isVersionNewer('v1.0.1', 'v7.7.3'), true)
   assert.equal(isVersionNewer('v8.0.0', 'v1.0.1'), false)

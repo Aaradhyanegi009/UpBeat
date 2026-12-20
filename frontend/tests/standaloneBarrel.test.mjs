@@ -380,7 +380,8 @@ test('resolveStandaloneAudio falls back to JioSaavn m4a and getAudioSource dedup
       try {
         const retried = await getAudioSource(dedupeVid, { title: 'Dedupe Song', artist: 'Artist' }, { bypassCache: true })
         assert.match(seenRetryUrls[0], /\/api\/audio-info\/dedupe00001\?.*retry=1/)
-        assert.match(retried?.url || '', /retry=1/)
+        assert.match(retried?.url || '', /_r=\d+/)
+        assert.doesNotMatch(retried?.url || '', /retry=1/)
       } finally {
         globalThis.fetch = prev2
       }
@@ -531,6 +532,102 @@ test('probeStreamUrlNative rejects 1MB-throttled streams (403 on bytes=1048576-1
     assert.deepEqual(playerClients, ['VISIONOS', 'ANDROID_VR'])
   } finally {
     invalidateCachedAudioSource(vid)
+    resetStorage()
+  }
+})
+
+test('resolveStandaloneAudio prefers verified itag 140 audio-only over itag 18 video and preserves visitorData across single-track invalidations', async () => {
+  const capCalls = []
+  const vid1 = 'zPref140001'
+  const vid2 = 'zPref140002'
+  invalidateCachedAudioSource(vid1, { clearVisitorData: true })
+
+  try {
+    await withWindowStub(async () => {
+      globalThis.window.Capacitor = {
+        isNativePlatform: () => true,
+        Plugins: {
+          CapacitorHttp: {
+            request: async (opts) => {
+              capCalls.push(opts)
+              const url = String(opts.url)
+              if (url.includes('/youtubei/v1/visitor_id')) {
+                const count = capCalls.filter((c) => c.url.includes('visitor_id')).length
+                return {
+                  status: 200,
+                  headers: {},
+                  data: { responseContext: { visitorData: `CgtVisitorKeep00${count}` } }
+                }
+              }
+              if (url.includes('/youtubei/v1/player')) {
+                const body = typeof opts.data === 'string' ? JSON.parse(opts.data) : opts.data
+                const v = body?.videoId
+                return {
+                  status: 200,
+                  headers: {},
+                  data: {
+                    playabilityStatus: { status: 'OK' },
+                    videoDetails: { lengthSeconds: '205', title: `Track ${v}`, author: 'Artist' },
+                    streamingData: {
+                      formats: [
+                        {
+                          itag: 18,
+                          mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                          bitrate: 500000,
+                          url: `https://gv.test/${v}_prog18.mp4?expire=9999999999`
+                        }
+                      ],
+                      adaptiveFormats: [
+                        {
+                          itag: 139,
+                          mimeType: 'audio/mp4; codecs="mp4a.40.5"',
+                          bitrate: 48000,
+                          url: `https://gv.test/${v}_he139.m4a?expire=9999999999`
+                        },
+                        {
+                          itag: 140,
+                          mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                          bitrate: 128000,
+                          url: `https://gv.test/${v}_aac140.m4a?expire=9999999999`
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+              if (url.includes('https://gv.test/')) {
+                if (opts.headers?.Range === 'bytes=0-0') {
+                  return { status: 206, headers: { 'content-range': 'bytes 0-0/2500000' }, data: '' }
+                }
+                return { status: 206, headers: {}, data: '' }
+              }
+              return { status: 404, headers: {}, data: '' }
+            }
+          }
+        }
+      }
+
+      // First track: should pick itag 140 ahead of itag 18 and itag 139
+      const res1 = await resolveStandaloneAudio(vid1, { title: 'Track 1', artist: 'Artist' }, { bypassCache: true })
+      assert.equal(res1?.url, `https://gv.test/${vid1}_aac140.m4a?expire=9999999999`)
+
+      // Single-track invalidation must NOT clear cachedVisitorData
+      invalidateCachedAudioSource(vid1)
+      const res2 = await resolveStandaloneAudio(vid2, { title: 'Track 2', artist: 'Artist' })
+      assert.equal(res2?.url, `https://gv.test/${vid2}_aac140.m4a?expire=9999999999`)
+
+      const visitorCallsBeforeClear = capCalls.filter((c) => c.url.includes('/youtubei/v1/visitor_id')).length
+      assert.equal(visitorCallsBeforeClear, 1)
+
+      // Explicit { clearVisitorData: true } clears cachedVisitorData and triggers fresh visitor_id fetch
+      invalidateCachedAudioSource(vid2, { clearVisitorData: true })
+      await resolveStandaloneAudio(vid2, { title: 'Track 2', artist: 'Artist' }, { bypassCache: true })
+      const visitorCallsAfterClear = capCalls.filter((c) => c.url.includes('/youtubei/v1/visitor_id')).length
+      assert.equal(visitorCallsAfterClear, 2)
+    })
+  } finally {
+    invalidateCachedAudioSource(vid1, { clearVisitorData: true })
+    invalidateCachedAudioSource(vid2, { clearVisitorData: true })
     resetStorage()
   }
 })

@@ -235,6 +235,8 @@ export default function App() {
     showNotify
   })
   companionCurrentTrackRef.current = currentTrack
+  const playbackModeRef = useRef(playbackMode)
+  playbackModeRef.current = playbackMode
 
   const {
     jamState, isJamModalOpen, setIsJamModalOpen,
@@ -709,7 +711,9 @@ export default function App() {
     const timer = setInterval(() => {
       if (hasBackend()) {
         checkSafari()
-        checkNowPlaying()
+        if (playbackModeRef.current === 'safari') {
+          checkNowPlaying()
+        }
       }
     }, 7000)
     return () => clearInterval(timer)

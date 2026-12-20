@@ -204,7 +204,7 @@ def _make_session() -> requests.Session:
 
 
 _SESSION = _ThreadLocalSession(_make_session)
-_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="upbeat-probe")
+_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="upbeat-probe")
 
 _VISITOR_DATA_TTL = 1500.0
 _VISITOR_DATA_VALUE = ""
@@ -247,6 +247,21 @@ _ANDROID_CLIENT_CONTEXT = {
 _ANDROID_UA = (
     "com.google.android.youtube/20.10.38 "
     "(Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip"
+)
+
+_ANDROID_VR_CLIENT_CONTEXT = {
+    "clientName": "ANDROID_VR",
+    "clientVersion": "1.60.19",
+    "osName": "Android",
+    "osVersion": "14",
+    "androidSdkVersion": 34,
+    "hl": "en",
+    "gl": "US",
+}
+_ANDROID_VR_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Quest 3 Build/UQ1A.240205.004) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/32.0.0.35.48.568434778 "
+    "SamsungBrowser/4.0 Chrome/122.0.6261.119 Mobile VR Safari/537.36"
 )
 
 _YT_WEB_CONTEXT = {
@@ -749,12 +764,13 @@ def _probe_stream_full_range(url: str, ua: str, declared_clen: int = 0) -> Optio
 def _fast_innertube_audio(video_id: str) -> Optional[Dict[str, Any]]:
     """
     Ultra-fast stream resolution using direct Innertube player API
-    (VISIONOS with visitorData primary, Android & iOS fallbacks).
+    (VISIONOS with visitorData primary, ANDROID_VR, Android & iOS fallbacks).
     Verifies byte-0, 1MB, and near-EOF byte ranges to reject 403-gated streams.
     """
     now = time.time()
     clients = [
         ("VISIONOS", _VISIONOS_CLIENT_CONTEXT, _VISIONOS_UA),
+        ("ANDROID_VR", _ANDROID_VR_CLIENT_CONTEXT, _ANDROID_VR_UA),
         ("ANDROID", _ANDROID_CLIENT_CONTEXT, _ANDROID_UA),
         ("IOS", _IOS_CLIENT_CONTEXT, _IOS_UA),
     ]
@@ -809,7 +825,7 @@ def _fast_innertube_audio(video_id: str) -> Optional[Dict[str, Any]]:
                         if f.get("itag") not in (139, 599)
                         and "mp4a.40.5" not in (f.get("mimeType") or "")
                     ],
-                    key=lambda x: -int(x.get("bitrate") or 0),
+                    key=lambda x: (0 if x.get("itag") == 140 else 1, -int(x.get("bitrate") or 0)),
                 )
                 other_audio = sorted(
                     [f for f in adaptive_formats if f not in non_he_m4a],
@@ -818,13 +834,13 @@ def _fast_innertube_audio(video_id: str) -> Optional[Dict[str, Any]]:
                 prog_18 = [f for f in progressive_formats if f.get("itag") == 18]
                 prog_other = [f for f in progressive_formats if f.get("itag") != 18]
 
-                candidates = prog_18 + prog_other + non_he_m4a + other_audio
+                candidates = non_he_m4a + prog_18 + prog_other + other_audio
                 if not candidates:
                     break
 
                 vdetails = data.get("videoDetails", {})
                 sec = int(vdetails.get("lengthSeconds") or 0)
-                for cand in candidates[:3]:
+                for cand in candidates[:4]:
                     declared_clen = int(cand.get("contentLength") or 0)
                     verified_clen = _probe_stream_full_range(cand["url"], ua, declared_clen)
                     if verified_clen is None:
@@ -841,6 +857,8 @@ def _fast_innertube_audio(video_id: str) -> Optional[Dict[str, Any]]:
                         "duration": sec,
                         "ts": now,
                     }
+                if client_tag == "VISIONOS" and attempt == 0:
+                    continue
                 break
             except Exception:
                 break

@@ -33,11 +33,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !ver.isEmpty {
             return ver
         }
-        return "1.0.1"
+        return "1.1.2"
     }()
     let githubRepo = "AaradhyaNegi009/UpBeat"
 
     var updateTimer: Timer?
+    var wakeObserver: NSObjectProtocol?
     var isUpdating = false
     var backgroundActivity: NSObjectProtocol?
     var pendingDeepLinks: [String] = []
@@ -111,6 +112,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         NSApp.activate(ignoringOtherApps: true)
 
         ensureBackendAndLoad()
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
 
         // Background check for updates 6 seconds after launch, then every 3 hours
         DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
@@ -969,6 +978,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         NSWorkspace.shared.open(logFile)
     }
 
+    @objc func handleSystemWake() {
+        if isPlayingAudio {
+            DispatchQueue.main.async { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.dispatchEvent(new CustomEvent('upbeat-system-wake'));",
+                    completionHandler: nil
+                )
+            }
+        }
+        let statusURL = URL(string: "http://127.0.0.1:8000/api/status")!
+        var req = URLRequest(url: statusURL)
+        req.timeoutInterval = 1.5
+
+        URLSession.shared.dataTask(with: req) { [weak self] _, response, _ in
+            guard let self = self else { return }
+            if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                return
+            }
+            DispatchQueue.main.async {
+                if self.backendProcess == nil || self.backendProcess?.isRunning == false {
+                    self.startBackendProcess()
+                }
+            }
+        }.resume()
+    }
+
     func ensureBackendAndLoad() {
         let statusURL = URL(string: "http://127.0.0.1:8000/api/status")!
         var req = URLRequest(url: statusURL)
@@ -1081,11 +1116,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        if nsErr.code != NSURLErrorCancelled {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                guard let self = self else { return }
-                self.ensureBackendAndLoad()
-            }
+        if nsErr.code == NSURLErrorCancelled || isMainAppLoaded {
+            return
+        }
+        let failingURL = (nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? webView.url
+        if let url = failingURL,
+           let host = url.host?.lowercased(),
+           host != "127.0.0.1" && host != "localhost" {
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, !self.isMainAppLoaded else { return }
+            self.ensureBackendAndLoad()
         }
     }
 
@@ -1398,6 +1440,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
     func applicationWillTerminate(_ notification: Notification) {
         updateTimer?.invalidate()
+        if let observer = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            wakeObserver = nil
+        }
         if let act = backgroundActivity {
             ProcessInfo.processInfo.endActivity(act)
         }
